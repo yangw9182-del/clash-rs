@@ -102,6 +102,11 @@ impl FakeDns {
 
     /// Filter corpus sizes plus how many skip decisions matched.  Powers the
     /// `/memory` endpoint so the router can show what the filter really costs.
+    ///
+    /// Read through `EnhancedResolver`'s own handle rather than through the
+    /// `FakeDns` lock: the filter is immutable after construction, so stats
+    /// need no await and must not contend with fake-IP allocation.
+    #[allow(dead_code)]
     pub fn filter_stats(&self) -> Option<FilterStats> {
         self.skipped_hostnames.as_ref().map(|set| set.stats())
     }
