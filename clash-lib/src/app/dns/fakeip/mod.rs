@@ -185,7 +185,7 @@ impl FakeDns {
 mod tests {
     use std::{net, sync::Arc};
 
-    use crate::app::dns::fakeip::{FilterSet, mem_store::InMemStore};
+    use crate::app::dns::fakeip::mem_store::InMemStore;
 
     use super::{FakeDns, Opts};
 
