@@ -143,8 +143,16 @@ jobs:
         # `standard` is clash-bin's own feature: it enables the protocol set
         # the router actually serves.  `jemallocator` matters here — the system
         # allocator fragments badly under the fake-ip churn this fixes.
+        #
+        # `-lgcc`: jemalloc is compiled with clang (see .cross/Dockerfile),
+        # which lowers `__builtin_ffsll` to a call to libgcc's `__ffsdi2`.
+        # Rust's musl targets link with `-nodefaultlibs`, so libgcc is not
+        # pulled in automatically and the link dies with
+        # "undefined reference to `__ffsdi2'".  Naming it explicitly lets the
+        # gcc driver that rustc invokes find it in its own libgcc directory.
         env:
           CLASH_DASHBOARD_PREBUILT: "1"
+          RUSTFLAGS: "-C link-arg=-lgcc"
         run: |
           cross build --locked --release \
             --target "$TARGET" \
