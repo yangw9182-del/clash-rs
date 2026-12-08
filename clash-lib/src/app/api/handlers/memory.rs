@@ -39,7 +39,12 @@ pub struct FakeIpFilterResponse {
     pub matched: u64,
 }
 
-pub async fn handle(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+/// Collect a full memory snapshot.
+///
+/// Shared by the REST `/memory` handler and the `/memory` websocket so both
+/// always report the same fields; adding a field used to silently break the
+/// websocket build.
+pub async fn snapshot(state: &AppState, oslimit: usize) -> GetMemoryResponse {
     let mgr = state.statistics_manager();
 
     // Clone the Arcs out of the components lock before awaiting so we never
@@ -65,9 +70,9 @@ pub async fn handle(State(state): State<Arc<AppState>>) -> impl IntoResponse {
                 matched: s.matched,
             });
 
-    let snapshot = GetMemoryResponse {
+    GetMemoryResponse {
         inuse: mgr.memory_usage(),
-        oslimit: usize::try_from(mgr.memory_limit()).unwrap_or(usize::MAX),
+        oslimit,
         fake_ip_entries,
         fake_ip_capacity: if fake_ip_capacity == usize::MAX {
             0
@@ -75,6 +80,11 @@ pub async fn handle(State(state): State<Arc<AppState>>) -> impl IntoResponse {
             fake_ip_capacity
         },
         fake_ip_filter,
-    };
-    Json(snapshot).into_response()
+    }
+}
+
+pub async fn handle(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let oslimit = usize::try_from(state.statistics_manager().memory_limit())
+        .unwrap_or(usize::MAX);
+    Json(snapshot(&state, oslimit).await).into_response()
 }

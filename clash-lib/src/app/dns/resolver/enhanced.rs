@@ -232,7 +232,7 @@ impl EnhancedResolver {
         // Build the skip filter once; both FakeDns and this resolver hold the
         // same Arc so the memory API can read its sizes lock-free.
         let fake_ip_filter: Option<Arc<fakeip::FilterSet>> =
-            if cfg.enhance_mode == DNSMode::FakeIp {
+            if matches!(cfg.enhance_mode, DNSMode::FakeIp) {
                 fakeip::FilterSet::from_patterns(
                     cfg.fake_ip_filter.iter().map(String::as_str),
                 )
@@ -849,7 +849,7 @@ impl ClashResolver for EnhancedResolver {
         fake_dns.reverse_lookup(ip).await
     }
 
-    async fn flush_fakeip(&mut self) {
+    async fn flush_fakeip(&self) {
         if let Some(fake_dns) = &self.fake_dns {
             let mut fake_dns = fake_dns.write().await;
             fake_dns.flush().await;

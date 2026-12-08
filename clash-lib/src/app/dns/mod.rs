@@ -21,7 +21,7 @@ mod server;
 
 pub use config::{Config, EdnsClientSubnet};
 
-pub use fakeip::{FilterSet as FakeIPFilter, Stats as FakeIPFilterStats};
+pub use fakeip::{FilterSet as FakeIPFilter, FilterStats as FakeIPFilterStats};
 
 pub use filters::PendingMmdb;
 pub use rule_dispatch::{PendingOutboundManager, PendingRouter, RuleDispatch};
@@ -126,7 +126,7 @@ pub trait ClashResolver: Sync + Send {
     async fn clear_cache(&self) {}
 
     /// Clear all fake-ip mappings. Default no-op for resolvers without fake-ip.
-    async fn flush_fakeip(&mut self) {}
+    async fn flush_fakeip(&self) {}
 
     /// Bucket sizes of the `fake-ip-filter` corpus plus how many skip
     /// decisions actually matched.  Default `None` for resolvers that do not

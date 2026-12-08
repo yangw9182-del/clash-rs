@@ -15,9 +15,8 @@ use tracing::{debug, warn};
 use crate::app::api::{
     AppState,
     handlers::{
-        connection::GetConnectionsQuery,
-        flows::ws_handle as flows_ws_handle,
-        memory::{GetMemoryQuery, GetMemoryResponse},
+        connection::GetConnectionsQuery, flows::ws_handle as flows_ws_handle,
+        memory::GetMemoryQuery,
     },
 };
 
@@ -107,10 +106,8 @@ pub async fn memory(
 
         loop {
             interval.tick().await;
-            let snapshot = GetMemoryResponse {
-                inuse: state.statistics_manager().memory_usage(),
-                oslimit: 0,
-            };
+            let snapshot =
+                crate::app::api::handlers::memory::snapshot(&state, 0).await;
 
             let body = match serde_json::to_string(&snapshot) {
                 Ok(body) => body,
