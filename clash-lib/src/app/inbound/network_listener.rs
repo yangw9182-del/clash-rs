@@ -24,6 +24,7 @@ use crate::proxy::tproxy::TproxyInbound;
 
 use crate::Dispatcher;
 use futures::future::BoxFuture;
+use std::{future::Future, time::Duration};
 use tracing::{Instrument, error, info, info_span, warn};
 
 #[cfg(feature = "shadowsocks")]
@@ -31,6 +32,51 @@ use crate::proxy::shadowsocks::inbound::{InboundOptions, ShadowsocksInbound};
 use std::sync::Arc;
 
 use crate::app::dns::ThreadSafeDNSResolver;
+
+/// Restart delay bounds for a listener that failed.
+///
+/// A listener that dies and is never restarted takes the whole inbound path
+/// with it: on the router that meant the transparent-proxy redirect listener
+/// vanishing and every connection timing out, with nothing left to bring it
+/// back — the supervisor only notices a *process* exit, and the process was
+/// still healthy.  Restarting is always better than giving up; the backoff
+/// keeps a hard failure (port taken, bad bind) from spinning.
+const LISTENER_RESTART_MIN: Duration = Duration::from_secs(1);
+const LISTENER_RESTART_MAX: Duration = Duration::from_secs(30);
+
+/// Run `listen` forever, restarting it with exponential backoff on any error
+/// return.
+///
+/// `listen_tcp`/`listen_udp` return `Ok(())` only when the listener was shut
+/// down cleanly, so that case is treated as terminal and propagated: a clean
+/// shutdown means the process is going away and there is nothing to restart.
+async fn keep_listening<F, Fut>(
+    what: &'static str,
+    name: String,
+    mut listen: F,
+) -> Result<(), crate::Error>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = std::io::Result<()>>,
+{
+    let mut backoff = LISTENER_RESTART_MIN;
+    loop {
+        match listen().await {
+            Ok(()) => {
+                warn!("{name} {what} listener stopped, not restarting");
+                return Ok(());
+            }
+            Err(e) => {
+                error!(
+                    "{name} {what} listener failed: {e}; restarting in {:?}",
+                    backoff
+                );
+            }
+        }
+        tokio::time::sleep(backoff).await;
+        backoff = (backoff * 2).min(LISTENER_RESTART_MAX);
+    }
+}
 
 pub(crate) fn build_network_listeners(
     inbound_opts: &InboundOpts,
@@ -55,32 +101,29 @@ pub(crate) fn build_network_listeners(
 
         if handler.handle_tcp() {
             let tcp_listener = handler.clone();
+            let tcp_name = name.to_owned();
 
-            let name = name.clone();
             runners.push(Box::pin(async move {
-                info!("{} TCP listening at: {}:{}", name, addr, port,);
-                tcp_listener
-                    .listen_tcp()
-                    .await
-                    .inspect_err(|x| {
-                        error!("handler {} tcp listen failed: {x}", name);
-                    })
-                    .map_err(|e| e.into())
+                info!("{} TCP listening at: {}:{}", tcp_name, addr, port,);
+                keep_listening("TCP", tcp_name, || {
+                    let l = tcp_listener.clone();
+                    async move { l.listen_tcp().await }
+                })
+                .await
             }));
         }
 
         if handler.handle_udp() {
             let udp_listener = handler.clone();
-            let name = name.clone();
+            let udp_name = name.to_owned();
             runners.push(Box::pin(async move {
-                udp_listener
-                    .listen_udp()
-                    .instrument(info_span!("udp_listener", inbound = %name))
-                    .await
-                    .inspect_err(|x| {
-                        error!("handler {} udp listen failed: {x}", name);
-                    })
-                    .map_err(|e| e.into())
+                let span = info_span!("udp_listener", inbound = %udp_name);
+                keep_listening("UDP", udp_name, || {
+                    let l = udp_listener.clone();
+                    let span = span.clone();
+                    async move { l.listen_udp().instrument(span).await }
+                })
+                .await
             }));
         }
 
