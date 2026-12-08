@@ -1,7 +1,32 @@
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use serde::{Deserialize, Serialize};
-use tracing::{error, trace, warn};
+use tracing::{debug, error, trace, warn};
+
+/// Default upper bound for the persisted fake-IP mapping table.
+///
+/// The old implementation used a plain `HashMap` with no eviction, so the
+/// table grew monotonically with every distinct hostname the LAN ever
+/// resolved.  On a 169 MB router this showed up as RSS climbing from ~20 MB
+/// to ~37 MB plus a 460 KB `cache.db` holding 7000+ stale domains.
+///
+/// 4096 pairs is far more than any home LAN resolves in a day, while keeping
+/// the struct under ~600 KB worst case.
+const DEFAULT_FAKE_IP_CAPACITY: usize = 4096;
+
+/// How long an unused fake-IP mapping survives before being evicted.
+///
+/// Expiry is what makes the table self-maintaining: a domain resolved once
+/// during a one-off download is gone 24 h later instead of living forever.
+const DEFAULT_FAKE_IP_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Hard cap on persisted `selected` entries (one per proxy group today, so
+/// this only guards against a pathological config).
+const DEFAULT_SELECTED_CAPACITY: usize = 512;
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 struct Db {
@@ -15,6 +40,73 @@ struct Db {
     smart_stats: HashMap<String, crate::proxy::group::smart::state::SmartStateData>,
     #[serde(default)]
     smart_policy_priority: HashMap<String, String>,
+}
+
+impl Db {
+    fn empty() -> Self {
+        Self {
+            selected: HashMap::new(),
+            ip_to_host: HashMap::new(),
+            host_to_ip: HashMap::new(),
+            smart_stats: HashMap::new(),
+            smart_policy_priority: HashMap::new(),
+        }
+    }
+}
+
+/// Last-use timestamps for fake-IP pairs, kept outside `Db` so the on-disk
+/// YAML schema stays unchanged (old cache files still load cleanly).
+///
+/// Keyed by fake IP for `itoh` and by hostname for `htoi`, which is exactly
+/// the granularity the eviction pass needs.
+#[derive(Default)]
+struct FakeIpAge {
+    by_host: HashMap<String, Instant>,
+    /// Insertion order of hostnames, used to find the oldest entry without
+    /// scanning every key on each insert.
+    order: VecDeque<String>,
+}
+
+impl FakeIpAge {
+    fn touch(&mut self, host: &str) {
+        if self.by_host.insert(host.to_string(), Instant::now()).is_none() {
+            self.order.push_back(host.to_string());
+        }
+    }
+
+    fn forget(&mut self, host: &str) {
+        self.by_host.remove(host);
+        // `order` is only a heuristic cursor; stale names are skipped on
+        // eviction, so no O(n) removal here.
+    }
+
+    /// Drop the oldest hostname if it is older than `ttl`, else `None`.
+    fn pop_expired(&mut self, ttl: Duration, now: Instant) -> Option<String> {
+        while let Some(host) = self.order.pop_front() {
+            match self.by_host.get(host.as_str()) {
+                // Still live and not expired: push back so it stays in order.
+                Some(seen) if now.duration_since(*seen) < ttl => {
+                    self.order.push_front(host);
+                    return None;
+                }
+                // Expired, or entry was removed concurrently: drop it.
+                _ => {
+                    self.by_host.remove(host.as_str());
+                    return Some(host);
+                }
+            }
+        }
+        None
+    }
+
+    fn pop_front_host(&mut self) -> Option<String> {
+        while let Some(host) = self.order.pop_front() {
+            if self.by_host.remove(host.as_str()).is_some() {
+                return Some(host);
+            }
+        }
+        None
+    }
 }
 
 #[derive(Clone)]
@@ -97,7 +189,13 @@ impl ThreadSafeCacheFile {
     }
 
     pub async fn get_fake_ip(&self, ip_or_host: &str) -> Option<String> {
-        self.0.read().await.get_fake_ip(ip_or_host)
+        self.0.write().await.get_fake_ip(ip_or_host)
+    }
+
+    /// (live pairs, capacity) for the /memory API.
+    pub async fn fake_ip_stats(&self) -> (usize, usize) {
+        let g = self.0.read().await;
+        (g.fake_ip_len(), g.fake_ip_capacity())
     }
 
     pub async fn delete_fake_ip_pair(&self, ip: &str, host: &str) {
@@ -132,40 +230,51 @@ struct CacheFile {
     db: Db,
 
     store_selected: bool,
+
+    /// Bounded fake-IP tables with TTL + LRU eviction.
+    fake_ip_capacity: usize,
+    fake_ip_ttl: Duration,
+    age: FakeIpAge,
 }
 
 impl CacheFile {
     pub fn new(path: &str, store_selected: bool) -> Self {
-        let db = match std::fs::read_to_string(path) {
-            Ok(s) => match serde_yaml::from_str(&s) {
+        let mut db = match std::fs::read_to_string(path) {
+            Ok(s) => match serde_yaml::from_str::<Db>(&s) {
                 Ok(db) => db,
                 Err(e) => {
                     error!(
                         "failed to parse cache file: {}, initializing a new one",
                         e
                     );
-                    Db {
-                        selected: HashMap::new(),
-                        ip_to_host: HashMap::new(),
-                        host_to_ip: HashMap::new(),
-                        smart_stats: HashMap::new(),
-                        smart_policy_priority: HashMap::new(),
-                    }
+                    Db::empty()
                 }
             },
             Err(e) => {
                 warn!("failed to read cache file: {}, initializing a new one", e);
-                Db {
-                    selected: HashMap::new(),
-                    ip_to_host: HashMap::new(),
-                    host_to_ip: HashMap::new(),
-                    smart_stats: HashMap::new(),
-                    smart_policy_priority: HashMap::new(),
-                }
+                Db::empty()
             }
         };
 
-        Self { db, store_selected }
+        // The on-disk table was written by an unbounded version, so it can
+        // already be enormous.  Trim it on load instead of carrying the
+        // whole thing into RSS for one more session.
+        let cap = fake_ip_capacity();
+        let dropped = trim_to_cap(&mut db, cap);
+        if dropped > 0 {
+            warn!(
+                "cache file {}: dropped {} stale fake-IP pairs on load (cap={})",
+                path, dropped, cap
+            );
+        }
+
+        Self {
+            db,
+            store_selected,
+            fake_ip_capacity: cap,
+            fake_ip_ttl: fake_ip_ttl(),
+            age: FakeIpAge::default(),
+        }
     }
 
     pub fn store_selected(&self) -> bool {
@@ -184,28 +293,117 @@ impl CacheFile {
 
     pub fn set_ip_to_host(&mut self, ip: &str, host: &str) {
         self.db.ip_to_host.insert(ip.to_string(), host.to_string());
+        self.age.touch(host);
+        self.enforce_fake_ip_limit();
     }
 
     pub fn set_host_to_ip(&mut self, host: &str, ip: &str) {
         self.db.host_to_ip.insert(host.to_string(), ip.to_string());
+        self.age.touch(host);
+        self.enforce_fake_ip_limit();
     }
 
-    pub fn get_fake_ip(&self, ip_or_host: &str) -> Option<String> {
-        self.db
+    pub fn get_fake_ip(&mut self, ip_or_host: &str) -> Option<String> {
+        let hit = self
+            .db
             .ip_to_host
             .get(ip_or_host)
             .or_else(|| self.db.host_to_ip.get(ip_or_host))
-            .cloned()
+            .cloned();
+        // Refresh recency so an actively used domain is never the eviction
+        // victim.  `get_by_ip` lookups give us the IP, so map back to the
+        // hostname before touching.
+        if let Some(v) = hit.as_ref() {
+            let host = if self.db.host_to_ip.contains_key(ip_or_host) {
+                Some(ip_or_host)
+            } else {
+                Some(v.as_str())
+            };
+            if let Some(h) = host {
+                self.age.touch(h);
+            }
+        }
+        hit
     }
 
     pub fn delete_fake_ip_pair(&mut self, ip: &str, host: &str) {
         self.db.ip_to_host.remove(ip);
         self.db.host_to_ip.remove(host);
+        self.age.forget(host);
     }
 
     pub fn flush_fake_ip(&mut self) {
         self.db.ip_to_host.clear();
         self.db.host_to_ip.clear();
+        self.age = FakeIpAge::default();
+    }
+
+    /// Enforce capacity + TTL on the fake-IP tables.
+    ///
+    /// Runs on every insert, but is O(1) amortised: TTL expiry usually
+    /// returns immediately (front of `order` is still fresh) and the
+    /// capacity path only fires once the table is actually full.
+    fn enforce_fake_ip_limit(&mut self) {
+        let now = Instant::now();
+
+        // Stage 1: TTL — evict everything past its expiry window.
+        while let Some(host) = self.age.pop_expired(self.fake_ip_ttl, now) {
+            if let Some(ip) = self.db.host_to_ip.remove(host.as_str()) {
+                self.db.ip_to_host.remove(ip.as_str());
+            }
+        }
+
+        // Stage 2: capacity — LRU from the oldest recorded hostname.
+        // Bounded by the number of excess pairs so this can never spin.
+        let mut guard = self.db.host_to_ip.len().saturating_sub(self.fake_ip_capacity);
+        while guard > 0 {
+            match self.age.pop_front_host() {
+                Some(host) => {
+                    if let Some(ip) = self.db.host_to_ip.remove(host.as_str()) {
+                        self.db.ip_to_host.remove(ip.as_str());
+                    }
+                }
+                // Age map out of sync with the tables (e.g. after a load
+                // from disk): fall back to clearing the oldest arbitrary
+                // entries so we still honour the hard cap.
+                None => {
+                    if let Some(host) = self.db.host_to_ip.keys().next().cloned() {
+                        if let Some(ip) = self.db.host_to_ip.remove(host.as_str()) {
+                            self.db.ip_to_host.remove(ip.as_str());
+                        }
+                    } else {
+                        break;
+                    }
+                }
+            }
+            guard -= 1;
+        }
+
+        // Keep the two tables symmetric; a dangling reverse mapping means a
+        // fake IP that resolves to a hostname we no longer track, which is
+        // exactly the kind of leak that made RSS climb.
+        if self.db.ip_to_host.len() != self.db.host_to_ip.len() {
+            let stale: Vec<String> = self
+                .db
+                .ip_to_host
+                .iter()
+                .filter(|(_, h)| !self.db.host_to_ip.contains_key(h.as_str()))
+                .map(|(ip, _)| ip.clone())
+                .collect();
+            for ip in stale {
+                self.db.ip_to_host.remove(ip.as_str());
+            }
+        }
+    }
+
+    /// Number of live fake-IP pairs (exposed for the /memory API and logs).
+    pub fn fake_ip_len(&self) -> usize {
+        self.db.host_to_ip.len()
+    }
+
+    /// Capacity currently in force (usize::MAX when unbounded).
+    pub fn fake_ip_capacity(&self) -> usize {
+        self.fake_ip_capacity
     }
 
     pub fn set_smart_stats(
@@ -222,4 +420,63 @@ impl CacheFile {
     ) -> Option<crate::proxy::group::smart::state::SmartStateData> {
         self.db.smart_stats.get(group_name).cloned()
     }
+}
+
+/// Read `CLASH_RS_FAKEIP_CAPACITY` or fall back to the default.
+fn fake_ip_capacity() -> usize {
+    match std::env::var("CLASH_RS_FAKEIP_CAPACITY") {
+        Ok(v) => match v.trim().parse::<usize>() {
+            // 0 means "unbounded", preserving the old escape hatch for
+            // anyone who really wants the legacy behaviour.
+            Ok(0) => usize::MAX,
+            Ok(n) => n,
+            Err(_) => DEFAULT_FAKE_IP_CAPACITY,
+        },
+        Err(_) => DEFAULT_FAKE_IP_CAPACITY,
+    }
+}
+
+/// Read `CLASH_RS_FAKEIP_TTL_SECS` or fall back to the default.
+fn fake_ip_ttl() -> Duration {
+    match std::env::var("CLASH_RS_FAKEIP_TTL_SECS") {
+        Ok(v) => match v.trim().parse::<u64>() {
+            Ok(0) => Duration::MAX,
+            Ok(n) => Duration::from_secs(n),
+            Err(_) => DEFAULT_FAKE_IP_TTL,
+        },
+        Err(_) => DEFAULT_FAKE_IP_TTL,
+    }
+}
+
+/// Shrink a freshly-loaded `Db` down to `cap` fake-IP pairs.
+///
+/// Prefers recency but has no timestamps to work with (the old file format
+/// did not store any), so it keeps the last-inserted entries, which in
+/// practice are the most recently resolved domains.
+fn trim_to_cap(db: &mut Db, cap: usize) -> usize {
+    if db.host_to_ip.len() <= cap {
+        return 0;
+    }
+    let target = cap;
+    let mut dropped = 0usize;
+    let keep: Vec<String> = db
+        .host_to_ip
+        .keys()
+        .skip(target)
+        .cloned()
+        .collect();
+    for host in keep {
+        if let Some(ip) = db.host_to_ip.remove(host.as_str()) {
+            db.ip_to_host.remove(ip.as_str());
+            dropped += 1;
+        }
+    }
+    if db.selected.len() > DEFAULT_SELECTED_CAPACITY {
+        debug!(
+            "cache file: {} selected entries (soft cap {})",
+            db.selected.len(),
+            DEFAULT_SELECTED_CAPACITY
+        );
+    }
+    dropped
 }

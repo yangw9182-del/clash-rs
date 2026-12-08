@@ -136,6 +136,13 @@ const ADAPTIVE_LOW_TOLERANCE: u16 = 20;
 /// (bytes/sec) skips switching round 250 KB/s = 256000 bytes/sec
 const TRAFFIC_SKIP_THRESHOLD_BPS: u64 = 250 * 1024;
 
+/// Whether the current traffic rate is high enough that switching should be
+/// deferred.  Factored out so the fast-path cache validates against exactly
+/// the same predicate the scan uses.
+fn traffic_skip_active() -> bool {
+    get_global_traffic_rate() > TRAFFIC_SKIP_THRESHOLD_BPS
+}
+
 // ============================================================================
 // Adaptive Tolerance State
 // ============================================================================
@@ -221,6 +228,58 @@ pub struct HandlerOptions {
     pub udp: bool,
 }
 
+/// Cached outcome of the last full [`Handler::fastest`] scan.
+///
+/// `fastest()` runs on *every* `connect_stream` / `connect_datagram` /
+/// `support_udp` / `get_active_proxy`, and a full scan walks every node with an
+/// async `proxy_state.read()` plus a `circuit_breaker.lock()` per node.  On a
+/// 46-node router that is roughly a hundred lock acquisitions per connection —
+/// the "switching nodes feels laggy" symptom.  This cache lets the hot path
+/// hand back the already-selected node while nothing that could change the
+/// decision has happened.
+///
+/// Invalidation is generation based: `round` covers healthcheck results (the
+/// proxy manager bumps it once per `check()` call) and `epoch` covers every
+/// state change this handler makes itself.
+struct FastPath {
+    /// The node currently selected, shared with connections.
+    proxy: Option<AnyOutboundHandler>,
+    /// Name of that node, kept for cheap comparisons against manual locks.
+    name: String,
+    /// Healthcheck round the decision was made in.
+    round: u64,
+    /// Traffic regime the decision was made in (see `traffic_skip_active`).
+    traffic_skip: bool,
+    /// Generation bumped by lock/force-switch/breaker/flush.
+    epoch: u64,
+    /// `epoch` the cached decision was stored under; `u64::MAX` = invalid.
+    cached_epoch: u64,
+    /// Whether the cached decision came from a manual lock (which outranks
+    /// every automatic rule until cleared).
+    locked: bool,
+}
+
+impl FastPath {
+    fn new() -> Self {
+        Self {
+            proxy: None,
+            name: String::new(),
+            round: 0,
+            traffic_skip: false,
+            epoch: 0,
+            cached_epoch: u64::MAX,
+            locked: false,
+        }
+    }
+
+    fn invalidate(&mut self) {
+        self.cached_epoch = u64::MAX;
+        self.proxy = None;
+        self.name.clear();
+        self.locked = false;
+    }
+}
+
 pub struct Handler {
     opts: HandlerOptions,
     /// Base tolerance (configured value, e.g. 30ms), restored upon switching
@@ -242,6 +301,8 @@ pub struct Handler {
     manual_lock: Mutex<Option<String>>,
     /// Passive failure circuit breaker state
     circuit_breaker: Mutex<CircuitBreakerState>,
+    /// Hot-path cache so per-connection selection does not rescan all nodes.
+    fast_path: Mutex<FastPath>,
 }
 
 impl std::fmt::Debug for Handler {
@@ -270,13 +331,24 @@ impl Handler {
             force_switch: AtomicBool::new(false),
             manual_lock: Mutex::new(None),
             circuit_breaker: Mutex::new(CircuitBreakerState::new()),
+            fast_path: Mutex::new(FastPath::new()),
+        }
+    }
+
+    /// Drop the hot-path cache.  Call this whenever something invalidates the
+    /// last selection without going through `fastest()`.
+    fn invalidate_fast_path(&self) {
+        if let Ok(mut cache) = self.fast_path.lock() {
+            cache.epoch = cache.epoch.wrapping_add(1);
+            cache.invalidate();
         }
     }
 
     pub(crate) fn record_failure(&self, name: &str) {
+        let mut tripped = false;
         if let Ok(mut cb) = self.circuit_breaker.lock() {
-            let newly_tripped = cb.record_failure(name, Instant::now());
-            if newly_tripped {
+            tripped = cb.record_failure(name, Instant::now());
+            if tripped {
                 warn!(
                     proxy = name,
                     group = self.name(),
@@ -285,11 +357,25 @@ impl Handler {
                 );
             }
         }
+        // A trip can change which node is eligible, so the cached selection is
+        // stale; a plain failure that does not trip changes nothing.
+        if tripped {
+            self.invalidate_fast_path();
+        }
     }
 
     pub(crate) fn record_success(&self, name: &str) {
+        let was_tripped = self
+            .circuit_breaker
+            .lock()
+            .map(|cb| cb.is_tripped(name, Instant::now()))
+            .unwrap_or(false);
         if let Ok(mut cb) = self.circuit_breaker.lock() {
             cb.record_success(name);
+        }
+        // Clearing a trip re-admits a node that the cache may have skipped.
+        if was_tripped {
+            self.invalidate_fast_path();
         }
     }
 
@@ -324,8 +410,86 @@ impl Handler {
     async fn fastest(&self, touch: bool) -> Option<AnyOutboundHandler> {
         let proxy_manager = self.proxy_manager.clone();
 
+        // --- Hot path: reuse the last decision when nothing moved. ----------
+        // This is what keeps per-connection cost off the O(nodes) scan.  Any
+        // of these make the cache unusable and fall through to a full scan:
+        //   * `touch` — the caller wants freshness (UDP/connector paths)
+        //   * pending force_switch
+        //   * a manual lock that changed since the decision
+        //   * a new healthcheck round (delays may have changed)
+        //   * an explicit epoch bump from a breaker trip or flush
+        if !touch && !self.force_switch.load(Ordering::Relaxed) {
+            let round = proxy_manager.check_round();
+            let lock = self.manual_lock.lock().ok().and_then(|l| l.clone());
+            let traffic_skip = traffic_skip_active();
+
+            if let Ok(mut cache) = self.fast_path.lock() {
+                let fresh = cache.cached_epoch == cache.epoch
+                    && cache.round == round
+                    && cache.traffic_skip == traffic_skip
+                    && match &lock {
+                        // A lock is authoritative while it holds.
+                        Some(locked) => cache.locked && cache.name == *locked,
+                        // Auto mode: a lock appearing invalidates the cache.
+                        None => !cache.locked,
+                    };
+
+                if fresh && let Some(proxy) = cache.proxy.clone() {
+                    trace!(proxy = %proxy.name(), "urltest fast path hit");
+                    return Some(proxy);
+                }
+
+                // Miss: mark the entry stale so a later failure cannot leave a
+                // half-updated cache behind.
+                cache.invalidate();
+                cache.round = round;
+                cache.traffic_skip = traffic_skip;
+                cache.locked = lock.is_some();
+            }
+        }
+
+        // Remember which generation this scan was started under, so a
+        // concurrent trip/flush during the scan cannot be papered over by the
+        // write-back below.  `None` means the mutex is poisoned, in which case
+        // we simply never cache the result.
+        let scanned_epoch = self.fast_path.lock().ok().map(|c| c.epoch);
+
+        let selected = self.fastest_scan(touch).await;
+
+        // Publish the decision for the next caller.  Only non-`touch` scans
+        // seed the cache; a `touch` scan was explicitly asked for freshness
+        // and may be reacting to a transient condition.
+        //
+        // `round` is re-read here rather than reused from the miss path: the
+        // scan awaits provider lookups and healthcheck results, so a newer
+        // round may already have landed.  Caching under the stale round would
+        // make the entry look fresh to a caller that should rescan.
+        if !touch
+            && let (Some(scanned_epoch), Ok(mut cache)) =
+                (scanned_epoch, self.fast_path.lock())
+            && cache.epoch == scanned_epoch
+        {
+            cache.cached_epoch = cache.epoch;
+            cache.round = self.proxy_manager.check_round();
+            cache.traffic_skip = traffic_skip_active();
+            cache.proxy = selected.clone();
+            cache.name = selected
+                .as_ref()
+                .map(|p| p.name().to_owned())
+                .unwrap_or_default();
+        }
+
+        selected
+    }
+
+    /// The uncached selection scan.  Split out of [`Self::fastest`] so the
+    /// hot path cache can be written in exactly one place.
+    async fn fastest_scan(&self, touch: bool) -> Option<AnyOutboundHandler> {
+        let proxy_manager = self.proxy_manager.clone();
+
         let proxies = self.get_proxies(touch).await;
         if proxies.is_empty() {
+            self.invalidate_fast_path();
             return None;
         }
 
@@ -441,7 +605,7 @@ impl Handler {
         // --- Check global traffic rate to determine whether to skip switching
         // round ---
         let traffic_rate = get_global_traffic_rate();
-        let traffic_skip = traffic_rate > TRAFFIC_SKIP_THRESHOLD_BPS;
+        let traffic_skip = traffic_skip_active();
 
         // --- Get current tolerance (may be reduced by adaptive logic) ---
         let effective_tolerance = if let Ok(state) = self.adaptive_state.lock() {
@@ -732,6 +896,10 @@ impl GroupProxyAPIResponse for Handler {
     /// latency node.
     fn force_fastest(&self) {
         self.force_switch.store(true, Ordering::Relaxed);
+        // The next fastest() must rescan; force_switch alone already bypasses
+        // the cache, and invalidating here keeps a concurrent hit from racing
+        // us between the flag store and its own read.
+        self.invalidate_fast_path();
         warn!("force_fastest: flag set, will switch on next fastest() call");
     }
 }
@@ -753,6 +921,8 @@ impl SelectorControl for Handler {
             if let Ok(mut lock) = self.manual_lock.lock() {
                 *lock = None;
                 warn!("manual_lock: cleared, resuming auto mode");
+                drop(lock);
+                self.invalidate_fast_path();
                 return Ok(());
             } else {
                 return Err(Error::Operation("manual_lock poisoned".to_string()));
@@ -767,6 +937,8 @@ impl SelectorControl for Handler {
                 self.fastest_proxy_index
                     .store(idx as u16, Ordering::Relaxed);
                 warn!(node = name, "manual_lock: locked to node");
+                drop(lock);
+                self.invalidate_fast_path();
                 Ok(())
             } else {
                 Err(Error::Operation("manual_lock poisoned".to_string()))

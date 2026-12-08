@@ -70,6 +70,9 @@ pub struct EnhancedResolver {
     proxy_server_domains: Option<trie::StringTrie<bool>>,
 
     fake_dns: Option<ThreadSafeFakeDns>,
+    /// Shared handle to the fake-IP skip filter built alongside `fake_dns`.
+    /// Immutable after construction, so stats need no lock.
+    fake_ip_filter: Option<Arc<fakeip::FilterSet>>,
 
     reverse_lookup_cache:
         Option<Arc<RwLock<lru_time_cache::LruCache<net::IpAddr, String>>>>,
@@ -115,6 +118,7 @@ impl EnhancedResolver {
             proxy_server_domains: None,
 
             fake_dns: None,
+            fake_ip_filter: None,
 
             reverse_lookup_cache: None,
         }
@@ -174,6 +178,7 @@ impl EnhancedResolver {
             proxy_server_domains: None,
 
             fake_dns: None,
+            fake_ip_filter: None,
 
             reverse_lookup_cache: None,
         });
@@ -223,6 +228,18 @@ impl EnhancedResolver {
         } else {
             None
         };
+
+        // Build the skip filter once; both FakeDns and this resolver hold the
+        // same Arc so the memory API can read its sizes lock-free.
+        let fake_ip_filter: Option<Arc<fakeip::FilterSet>> =
+            if cfg.enhance_mode == DNSMode::FakeIp {
+                fakeip::FilterSet::from_patterns(
+                    cfg.fake_ip_filter.iter().map(String::as_str),
+                )
+                .map(Arc::new)
+            } else {
+                None
+            };
 
         Self {
             ipv6: AtomicBool::new(cfg.ipv6),
@@ -310,15 +327,7 @@ impl EnhancedResolver {
                 DNSMode::FakeIp => Some(Arc::new(RwLock::new(
                     fakeip::FakeDns::new(fakeip::Opts {
                         ipnet: cfg.fake_ip_range,
-                        skipped_hostnames: if !cfg.fake_ip_filter.is_empty() {
-                            let mut host = trie::StringTrie::new();
-                            for domain in cfg.fake_ip_filter.iter() {
-                                host.insert(domain.as_str(), Arc::new(true));
-                            }
-                            Some(host)
-                        } else {
-                            None
-                        },
+                        skipped_hostnames: fake_ip_filter.clone(),
                         store: if cfg.store_fake_ip {
                             Box::new(FileStore::new(store))
                         } else {
@@ -335,6 +344,8 @@ impl EnhancedResolver {
                 }
                 _ => None,
             },
+
+            fake_ip_filter,
 
             proxy_resolver,
             proxy_server_domains: proxy_server_domains_trie,
@@ -838,11 +849,17 @@ impl ClashResolver for EnhancedResolver {
         fake_dns.reverse_lookup(ip).await
     }
 
-    async fn flush_fakeip(&self) {
+    async fn flush_fakeip(&mut self) {
         if let Some(fake_dns) = &self.fake_dns {
             let mut fake_dns = fake_dns.write().await;
             fake_dns.flush().await;
         }
+    }
+
+    fn fake_ip_filter_stats(&self) -> Option<fakeip::FilterStats> {
+        // The filter corpus is immutable after construction, so this needs no
+        // lock and can be polled by the memory API at any time.
+        self.fake_ip_filter.as_ref().map(|f| f.stats())
     }
 }
 

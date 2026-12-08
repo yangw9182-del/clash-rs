@@ -1,20 +1,22 @@
 use std::{net, sync::Arc};
 
-use crate::{Error, common::trie};
+use crate::Error;
 
 use async_trait::async_trait;
 use byteorder::{BigEndian, ByteOrder};
 use tokio::sync::RwLock;
 
 mod file_store;
+mod filter;
 mod mem_store;
 
 pub use file_store::FileStore;
+pub use filter::{FilterSet, Stats as FilterStats};
 pub use mem_store::InMemStore;
 
 pub struct Opts {
     pub ipnet: ipnet::IpNet,
-    pub skipped_hostnames: Option<trie::StringTrie<bool>>,
+    pub skipped_hostnames: Option<Arc<FilterSet>>,
     pub store: Box<dyn Store>,
 }
 
@@ -38,7 +40,7 @@ pub struct FakeDns {
     #[allow(dead_code)]
     gateway: u32,
     offset: u32,
-    skipped_hostnames: Option<trie::StringTrie<bool>>,
+    skipped_hostnames: Option<Arc<FilterSet>>,
     ipnet: ipnet::IpNet,
     store: Box<dyn Store>,
 }
@@ -95,7 +97,13 @@ impl FakeDns {
     pub fn should_skip(&self, domain: &str) -> bool {
         self.skipped_hostnames
             .as_ref()
-            .is_some_and(|host| host.search(domain).is_some())
+            .is_some_and(|set| set.matches(domain))
+    }
+
+    /// Filter corpus sizes plus how many skip decisions matched.  Powers the
+    /// `/memory` endpoint so the router can show what the filter really costs.
+    pub fn filter_stats(&self) -> Option<FilterStats> {
+        self.skipped_hostnames.as_ref().map(|set| set.stats())
     }
 
     #[allow(dead_code)]
@@ -172,7 +180,7 @@ impl FakeDns {
 mod tests {
     use std::{net, sync::Arc};
 
-    use crate::{app::dns::fakeip::mem_store::InMemStore, common::trie};
+    use crate::app::dns::fakeip::{FilterSet, mem_store::InMemStore};
 
     use super::{FakeDns, Opts};
 
@@ -242,12 +250,11 @@ mod tests {
         let store = Box::new(InMemStore::new(10));
 
         let ipnet = "192.168.0.0/30".parse::<ipnet::IpNet>().unwrap();
-        let mut tree = trie::StringTrie::new();
-        tree.insert("example.com", Arc::new(false));
+        let filter = super::FilterSet::from_patterns(["example.com"]).unwrap();
 
         let pool = FakeDns::new(Opts {
             ipnet,
-            skipped_hostnames: Some(tree),
+            skipped_hostnames: Some(Arc::new(filter)),
             store,
         })
         .unwrap();
