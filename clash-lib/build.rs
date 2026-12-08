@@ -71,6 +71,9 @@ fn build_dashboard() -> anyhow::Result<()> {
         return Ok(());
     }
 
+    // Set by CI after producing `dist/` on the host; see the check below.
+    println!("cargo:rerun-if-env-changed=CLASH_DASHBOARD_PREBUILT");
+
     let manifest_dir = std::env::var("CARGO_MANIFEST_DIR")?;
     let dashboard_dir =
         std::path::PathBuf::from(&manifest_dir).join("../clash-dashboard");
@@ -101,6 +104,23 @@ fn build_dashboard() -> anyhow::Result<()> {
 
     // On Windows npm is a .cmd script, not a binary.
     let npm = if cfg!(windows) { "npm.cmd" } else { "npm" };
+
+    // Cross builds run inside a container image that has no Node.js, and
+    // installing it there on every build is slow and flaky.  When the caller
+    // has already produced `dist/` on the host (where Node is available), skip
+    // the two npm steps entirely and just let rust-embed pick the files up.
+    //
+    // Guarded on `dist/index.html` so the flag alone cannot produce an empty
+    // UI: if the directory is missing, fall through and build it here.
+    let dist_index = dashboard_dir.join("dist").join("index.html");
+    if std::env::var_os("CLASH_DASHBOARD_PREBUILT").is_some() && dist_index.exists()
+    {
+        println!(
+            "cargo:warning=using prebuilt clash-dashboard dist at {}",
+            dashboard_dir.join("dist").display()
+        );
+        return Ok(());
+    }
 
     // Use /tmp for the npm cache so that non-root users inside cross containers
     // (which run as UID 1001) are not blocked by a root-owned /.npm directory

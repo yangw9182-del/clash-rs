@@ -127,10 +127,24 @@ jobs:
         id: sha
         run: echo "short=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
 
+      - name: Build the dashboard on the runner
+        # The cross image has no Node.js, and installing it inside the
+        # container on every build was both slow and the flakiest step of the
+        # old workflow.  The runner image ships Node, so build here and let
+        # clash-lib/build.rs skip npm inside the container.
+        run: |
+          cd clash-dashboard
+          npm ci --prefer-offline
+          npm run build
+          test -f dist/index.html
+          echo "dashboard dist: $(du -sh dist | cut -f1)"
+
       - name: Build (armv7 musl, static, jemalloc)
         # `standard` is clash-bin's own feature: it enables the protocol set
         # the router actually serves.  `jemallocator` matters here — the system
         # allocator fragments badly under the fake-ip churn this fixes.
+        env:
+          CLASH_DASHBOARD_PREBUILT: "1"
         run: |
           cross build --locked --release \
             --target "$TARGET" \
