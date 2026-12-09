@@ -1137,10 +1137,13 @@ async fn test_version_endpoint() {
         json.get("version").and_then(|v| v.as_str()).is_some(),
         "'version' field should be a string"
     );
+    // Advertising the Meta surface is what makes Clash-Meta clients treat
+    // url-test groups as interactive (pin/unpin a node), which this core
+    // supports via PUT /proxies/<group> and /group/<group>/delay.
     assert_eq!(
         json.get("meta").and_then(|v| v.as_bool()),
-        Some(false),
-        "'meta' field should be false"
+        Some(true),
+        "'meta' field should be true: url-test pinning is implemented"
     );
 }
 

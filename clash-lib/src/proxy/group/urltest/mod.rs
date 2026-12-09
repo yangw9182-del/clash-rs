@@ -894,13 +894,31 @@ impl GroupProxyAPIResponse for Handler {
     /// Set force switch flag after manual healthcheck.
     /// Next fastest() call will ignore tolerance and directly choose lowest
     /// latency node.
+    ///
+    /// Also drops a manual pin: a latency test on the group is the user saying
+    /// "pick the fastest again", so it must undo PUT /proxies/<group>.  Before
+    /// this, the lock survived (fastest_scan returns the locked node first),
+    /// so the panel ran a test, kept showing the old node and looked broken.
     fn force_fastest(&self) {
+        // Clear the pin first, then the cache, so a concurrent fastest() cannot
+        // read the cleared lock against a cached (locked) decision.
+        if let Ok(mut lock) = self.manual_lock.lock()
+            && let Some(locked) = lock.take()
+        {
+            warn!(node = locked, "force_fastest: manual lock cleared, resuming auto mode");
+        }
         self.force_switch.store(true, Ordering::Relaxed);
         // The next fastest() must rescan; force_switch alone already bypasses
         // the cache, and invalidating here keeps a concurrent hit from racing
         // us between the flag store and its own read.
         self.invalidate_fast_path();
         warn!("force_fastest: flag set, will switch on next fastest() call");
+    }
+
+    /// The pinned node, if any.  Exposed as `fixed` in the group map so
+    /// Clash-Meta clients can render "this group is pinned to X".
+    fn get_fixed(&self) -> Option<String> {
+        self.manual_lock.lock().ok().and_then(|l| l.clone())
     }
 }
 
@@ -1128,14 +1146,22 @@ mod tests {
         // Manually lock to "a"
         handler.select("a").await.unwrap();
         assert_eq!(handler.get_active_proxy().await.unwrap().name(), "a");
+        assert_eq!(handler.get_fixed().as_deref(), Some("a"));
 
-        // force_fastest() should NOT clear manual_lock
+        // force_fastest() (a group latency test) releases the pin and picks the
+        // fastest node again.
         handler.force_fastest();
+        assert_eq!(handler.get_active_proxy().await.unwrap().name(), "b");
+        assert_eq!(handler.get_fixed(), None);
+
+        // Pin again to cover the explicit unlock path below.
+        handler.select("a").await.unwrap();
         assert_eq!(handler.get_active_proxy().await.unwrap().name(), "a");
 
         // Unlock by selecting empty string or "auto"
         handler.select("").await.unwrap();
         assert_eq!(handler.get_active_proxy().await.unwrap().name(), "b");
+        assert_eq!(handler.get_fixed(), None);
     }
 
     #[tokio::test]

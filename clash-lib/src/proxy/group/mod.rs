@@ -49,10 +49,25 @@ pub trait GroupProxyAPIResponse: OutboundHandler {
             Box::new(all.iter().map(|x| x.name().to_owned()).collect::<Vec<_>>())
                 as _,
         );
+
+        // `fixed` mirrors Clash.Meta: present only while the group is pinned to
+        // a node on purpose (url-test manual_lock).  Clients that know the field
+        // render the group as pinned instead of "auto picking", and its absence
+        // means auto.  Deliberately not emitted as null so the JSON for every
+        // unpinned group stays byte-identical to what the router shipped before.
+        if let Some(fixed) = self.get_fixed() {
+            m.insert("fixed".to_string(), Box::new(fixed) as _);
+        }
         m
     }
 
     fn icon(&self) -> Option<String> {
+        None
+    }
+
+    /// Name of the node this group is pinned to, if any.
+    /// Default: never pinned.  url-test overrides this with its manual lock.
+    fn get_fixed(&self) -> Option<String> {
         None
     }
 
