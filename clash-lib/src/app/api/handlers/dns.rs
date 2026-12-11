@@ -36,7 +36,34 @@ pub fn routes(
     let state = DNSState { components };
     Router::new()
         .route("/query", get(query_dns))
+        .route("/fakeip/hits", get(fakeip_hits))
         .with_state(state)
+}
+
+/// `GET /dns/fakeip/hits` — which `fake-ip-filter` patterns have actually
+/// matched since this process started, and when.
+///
+/// The on-router upkeep script (`fakeip-decay`) uses this to age entries out.
+/// A whitelisted domain resolves to a **real** IP, so its traffic never enters
+/// `/flows`; the filter matcher is the only place that sees the domain while it
+/// is still whitelisted.
+///
+/// `day` is a Unix day number (epoch/86400).  A fresh process starts with an
+/// empty map, so the script must merge with its own persisted stamps instead of
+/// trusting this alone.
+async fn fakeip_hits(State(state): State<DNSState>) -> impl IntoResponse {
+    let resolver = state.resolver();
+    let mut hits = resolver.fake_ip_filter_hits();
+    hits.sort_unstable_by(|a, b| a.pattern.cmp(&b.pattern));
+    Json(serde_json::json!({
+        "day": crate::app::dns::fakeip_day_number(),
+        "count": hits.len(),
+        "hits": hits
+            .into_iter()
+            .map(|h| serde_json::json!({ "pattern": h.pattern, "day": h.day }))
+            .collect::<Vec<_>>(),
+    }))
+    .into_response()
 }
 
 #[derive(Deserialize)]

@@ -21,7 +21,14 @@ mod server;
 
 pub use config::{Config, EdnsClientSubnet};
 
-pub use fakeip::{FilterSet as FakeIPFilter, FilterStats as FakeIPFilterStats};
+pub use fakeip::{
+    FilterSet as FakeIPFilter, FilterStats as FakeIPFilterStats,
+    PatternHit as FakeIPFilterHit,
+};
+
+/// Today's Unix day number, re-exported so the API layer can report which day
+/// the hit stamps belong to without duplicating the epoch/86400 maths.
+pub use fakeip::day_number as fakeip_day_number;
 
 pub use filters::PendingMmdb;
 pub use rule_dispatch::{PendingOutboundManager, PendingRouter, RuleDispatch};
@@ -133,6 +140,13 @@ pub trait ClashResolver: Sync + Send {
     /// run a fake-ip filter.
     fn fake_ip_filter_stats(&self) -> Option<FakeIPFilterStats> {
         None
+    }
+
+    /// Patterns of `fake-ip-filter` that have actually matched since startup,
+    /// with the Unix day number of their last hit.  Default empty for
+    /// resolvers that run no filter.
+    fn fake_ip_filter_hits(&self) -> Vec<FakeIPFilterHit> {
+        Vec::new()
     }
 }
 

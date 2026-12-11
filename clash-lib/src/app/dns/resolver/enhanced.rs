@@ -861,6 +861,16 @@ impl ClashResolver for EnhancedResolver {
         // lock and can be polled by the memory API at any time.
         self.fake_ip_filter.as_ref().map(|f| f.stats())
     }
+
+    fn fake_ip_filter_hits(&self) -> Vec<fakeip::PatternHit> {
+        // Same reasoning as the stats above: the tracker lives behind its own
+        // mutex, never touches the `FakeDns` write lock, and is bounded by the
+        // number of patterns actually seen.
+        self.fake_ip_filter
+            .as_ref()
+            .map(|f| f.hits())
+            .unwrap_or_default()
+    }
 }
 
 #[cfg(test)]

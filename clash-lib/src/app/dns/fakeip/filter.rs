@@ -23,7 +23,7 @@
 //! no need to prune "unused" entries to keep the router healthy.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -31,6 +31,18 @@ use std::{
 };
 
 use crate::common::trie;
+
+/// Unix day number (epoch seconds / 86400).
+///
+/// Used as the "last hit day" stamp so the on-router upkeep script can compare
+/// digits instead of timestamps.  `0` means "never hit since this process
+/// started", which is why the script must take `max(persisted, kernel)`.
+pub fn day_number() -> u32 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| (d.as_secs() / 86_400) as u32)
+        .unwrap_or(0)
+}
 
 /// Where a pattern ended up after bucketing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,6 +65,23 @@ pub struct Stats {
     pub matched: u64,
 }
 
+/// One pattern's last-hit day, already rendered back into config syntax.
+#[derive(Debug, Clone)]
+pub struct PatternHit {
+    /// The pattern as it appeared in `fake-ip-filter`, lowercased and
+    /// normalised (`+.foo.com`, `*.foo.com`, `foo.com`, …).
+    pub pattern: String,
+    /// Unix day number of the last hit.  Never `0`; unhit patterns are absent.
+    pub day: u32,
+}
+
+/// One successful match: which bucket won, and the pattern key when the bucket
+/// can name it.  `key: None` means "matched, but nothing worth tracking".
+struct Hit<'a> {
+    bucket: Bucket,
+    key: Option<&'a str>,
+}
+
 /// A parsed `fake-ip-filter`.
 pub struct FilterSet {
     deep: HashSet<Box<str>>,
@@ -62,7 +91,25 @@ pub struct FilterSet {
     exotic: Option<trie::StringTrie<bool>>,
     exotic_count: usize,
     matched: AtomicU64,
+    /// `pattern key -> (bucket, last hit day)`.  Only patterns that have
+    /// actually matched since startup appear here, so the footprint is bounded
+    /// by *used* entries (hundreds), not by the whole 6115-pattern corpus.
+    ///
+    /// The bucket is kept with the key because the same bare suffix can exist as
+    /// both `foo.com` and `+.foo.com`; without it, spelling the key back into
+    /// config form would be a guess.
+    ///
+    /// A `std::sync::Mutex` is safe here: `matches()` is only ever called from
+    /// `FakeDns::should_skip`, which runs while the caller already holds the
+    /// `FakeDns` write lock, so this never contends and never awaits.
+    hits: std::sync::Mutex<HashMap<Box<str>, (Bucket, u32)>>,
 }
+
+/// Hard ceiling on tracked patterns.  Reached only if more than this many
+/// distinct patterns are hit in one process lifetime, which would mean the
+/// whole corpus is live — at that point the upkeep script has nothing to
+/// delete anyway, so dropping further tracking is harmless.
+const HITS_CAP: usize = 8192;
 
 impl FilterSet {
     /// Build from config patterns.  Returns `None` when no pattern is usable,
@@ -78,6 +125,7 @@ impl FilterSet {
             exotic: None,
             exotic_count: 0,
             matched: AtomicU64::new(0),
+            hits: std::sync::Mutex::new(HashMap::new()),
         };
 
         let mut exotic_patterns: Vec<Box<str>> = Vec::new();
@@ -164,16 +212,62 @@ impl FilterSet {
             host
         };
 
-        let hit = self.matches_lowered(host);
-        if hit {
+        if let Some(hit) = self.matches_lowered(host) {
             self.matched.fetch_add(1, Ordering::Relaxed);
+            if let Some(key) = hit.key {
+                self.record_hit(hit.bucket, key);
+            }
+            return true;
         }
-        hit
+        false
     }
 
-    fn matches_lowered(&self, host: &str) -> bool {
-        if !self.exact.is_empty() && self.exact.contains(host) {
-            return true;
+    /// Stamp `pattern` with today's day number.  Called at most once per
+    /// filtered lookup, so the mutex is taken once per *hit*, never per miss.
+    ///
+    /// Once [`HITS_CAP`] distinct patterns are tracked, new ones are ignored
+    /// rather than evicting old ones: an untracked-but-hit pattern would look
+    /// cold to the upkeep script, and "looks cold" is what eventually deletes
+    /// it.  Refusing to grow is the safe failure mode; the cap is far above any
+    /// realistic live subset (a hit means the domain was just resolved, so the
+    /// tracked set is the in-use set).
+    fn record_hit(&self, bucket: Bucket, key: &str) {
+        let Ok(mut hits) = self.hits.lock() else {
+            return;
+        };
+        let today = day_number();
+        if let Some(slot) = hits.get_mut(key) {
+            // Refresh the day only; the bucket recorded on first insert already
+            // says how to spell the key back, and each bare suffix has exactly
+            // one bucket in practice.
+            slot.1 = today;
+        } else if hits.len() < HITS_CAP {
+            hits.insert(Box::from(key), (bucket, today));
+        }
+    }
+
+    /// Every pattern that has matched since this process started, rendered back
+    /// into config syntax so the upkeep script can match it against the lists.
+    pub fn hits(&self) -> Vec<PatternHit> {
+        let Ok(hits) = self.hits.lock() else {
+            return Vec::new();
+        };
+        hits.iter()
+            .map(|(key, (bucket, day))| PatternHit {
+                pattern: render_key(*bucket, key),
+                day: *day,
+            })
+            .collect()
+    }
+
+    fn matches_lowered(&self, host: &str) -> Option<Hit<'_>> {
+        if !self.exact.is_empty()
+            && let Some(key) = self.exact.get(host)
+        {
+            return Some(Hit {
+                bucket: Bucket::Exact,
+                key: Some(&**key),
+            });
         }
 
         // `+.foo.com` covers foo.com and every descendant: walk the label
@@ -181,8 +275,11 @@ impl FilterSet {
         if !self.deep.is_empty() {
             let mut suffix = host;
             loop {
-                if self.deep.contains(suffix) {
-                    return true;
+                if let Some(key) = self.deep.get(suffix) {
+                    return Some(Hit {
+                        bucket: Bucket::Deep,
+                        key: Some(&**key),
+                    });
                 }
                 match suffix.split_once('.') {
                     Some((_, tail)) => suffix = tail,
@@ -195,18 +292,29 @@ impl FilterSet {
         // first label can match.
         if !self.single.is_empty()
             && let Some((_, tail)) = host.split_once('.')
-            && self.single.contains(tail)
+            && let Some(key) = self.single.get(tail)
         {
-            return true;
+            return Some(Hit {
+                bucket: Bucket::Single,
+                key: Some(&**key),
+            });
         }
 
         if let Some(tree) = &self.exotic
             && tree.search(host).is_some()
         {
-            return true;
+            // `key: None` on purpose.  The trie cannot hand back which pattern
+            // matched, and an exotic pattern like `+.stun.*.*` matches unbounded
+            // distinct hosts — recording each one would turn the tracker into an
+            // unbounded host log.  Exotic patterns are glob infrastructure and
+            // never age out anyway, so there is nothing to track.
+            return Some(Hit {
+                bucket: Bucket::Exotic,
+                key: None,
+            });
         }
 
-        false
+        None
     }
 
     pub fn stats(&self) -> Stats {
@@ -218,6 +326,18 @@ impl FilterSet {
             total: self.len(),
             matched: self.matched.load(Ordering::Relaxed),
         }
+    }
+}
+
+/// The buckets store a bare suffix; restore the `+.` / `*.` prefix so the
+/// output lines up with how the pattern appears in `config.yaml`.
+fn render_key(bucket: Bucket, key: &str) -> String {
+    match bucket {
+        Bucket::Deep => format!("+.{key}"),
+        Bucket::Single => format!("*.{key}"),
+        // Exotic patterns are never tracked, so a stored exotic key can only be
+        // a suffix the trie handed back verbatim.
+        Bucket::Exact | Bucket::Exotic => key.to_string(),
     }
 }
 
@@ -399,5 +519,69 @@ mod tests {
         assert!(f.matches("a.example.com"));
         assert!(!f.matches("other.test"));
         assert_eq!(f.stats().matched, 1);
+    }
+
+    #[test]
+    fn hits_are_recorded_with_the_pattern_spelling() {
+        let f = set(&["+.example.com", "*.single.test", "exact.test"]);
+        assert!(f.matches("a.example.com"));
+        assert!(f.matches("b.example.com"));
+        assert!(f.matches("one.single.test"));
+        assert!(f.matches("exact.test"));
+        assert!(!f.matches("miss.test"));
+
+        let hits = f.hits();
+        let mut got: Vec<(String, u32)> =
+            hits.into_iter().map(|h| (h.pattern, h.day)).collect();
+        got.sort();
+        let today = super::day_number();
+        assert_eq!(
+            got,
+            vec![
+                ("+.example.com".to_string(), today),
+                ("*.single.test".to_string(), today),
+                ("exact.test".to_string(), today),
+            ]
+        );
+    }
+
+    #[test]
+    fn unhit_patterns_are_absent_from_hits() {
+        let f = set(&["+.used.com", "+.unused.com"]);
+        assert!(f.matches("a.used.com"));
+        let hits = f.hits();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].pattern, "+.used.com");
+    }
+
+    #[test]
+    fn a_second_hit_refreshes_the_day() {
+        let f = set(&["+.example.com"]);
+        assert!(f.matches("a.example.com"));
+        {
+            // Simulate an older stamp: the tracker must overwrite it, never keep
+            // the first day seen.
+            let mut guard = f.hits.lock().unwrap();
+            guard.get_mut("example.com").unwrap().1 = 1;
+        }
+        assert!(f.matches("b.example.com"));
+        let hits = f.hits();
+        assert_eq!(hits[0].day, super::day_number());
+    }
+
+    #[test]
+    fn hit_tracking_stops_growing_at_the_cap() {
+        let mut patterns = Vec::new();
+        for i in 0..(super::HITS_CAP + 5) {
+            patterns.push(format!("+.d{i}.test"));
+        }
+        let refs: Vec<&str> = patterns.iter().map(String::as_str).collect();
+        let f = super::FilterSet::from_patterns(refs).unwrap();
+        for i in 0..(super::HITS_CAP + 5) {
+            assert!(f.matches(&format!("x.d{i}.test")));
+        }
+        // Matching still works past the cap; only tracking is refused.
+        assert_eq!(f.hits().len(), super::HITS_CAP);
+        assert_eq!(f.stats().matched, (super::HITS_CAP + 5) as u64);
     }
 }

@@ -11,7 +11,7 @@ mod filter;
 mod mem_store;
 
 pub use file_store::FileStore;
-pub use filter::{FilterSet, Stats as FilterStats};
+pub use filter::{FilterSet, PatternHit, Stats as FilterStats, day_number};
 pub use mem_store::InMemStore;
 
 pub struct Opts {
