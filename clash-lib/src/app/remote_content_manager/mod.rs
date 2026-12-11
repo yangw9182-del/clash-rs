@@ -138,6 +138,18 @@ pub struct ProxyManager {
     /// Configurable via `CLASH_RS_HEALTHCHECK_CONCURRENCY` env var (default 8).
     /// Limits CPU/memory burst on low-RAM routers when many proxies are alive.
     check_semaphore: Arc<Semaphore>,
+    /// Timeout applied to health checks that pass `None` (the periodic sweep
+    /// and post-update checks).  Configurable via
+    /// `CLASH_RS_HEALTHCHECK_TIMEOUT_MS` env var, default 3000ms.
+    ///
+    /// Why an env var and not a config key: `HealthCheck` in
+    /// `config/internal/proxy.rs` has no `timeout` field and no
+    /// `deny_unknown_fields`, so a `timeout:` key in a group/provider block is
+    /// silently dropped.  The group's own `timeout` is ignored for the same
+    /// reason.  A single process-wide value is what the router actually needs —
+    /// a dead node must not hold a healthcheck slot for 5s while 21 others
+    /// queue behind it.
+    hc_timeout: Duration,
 }
 
 #[derive(Clone, Default)]
@@ -177,6 +189,13 @@ impl ProxyManager {
             .and_then(|s| s.parse().ok())
             .filter(|v: &usize| *v > 0)
             .unwrap_or(8);
+        // Default 3000ms: the router asks for "测速最高 3000 毫秒" so a dead
+        // node cannot occupy one of the 4 concurrency slots for 5s.
+        let hc_timeout_ms = std::env::var("CLASH_RS_HEALTHCHECK_TIMEOUT_MS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .filter(|v: &u64| *v >= 100)
+            .unwrap_or(3000);
         Self {
             unified_delay: Arc::new(AtomicBool::new(unified_delay)),
             dns_resolver,
@@ -186,6 +205,7 @@ impl ProxyManager {
             check_round: Arc::new(AtomicU64::new(0)),
             backoff_rounds,
             check_semaphore: Arc::new(Semaphore::new(concurrency)),
+            hc_timeout: Duration::from_millis(hc_timeout_ms),
         }
     }
 
@@ -926,8 +946,11 @@ impl ProxyManager {
         trace!("started");
         let name = outbound.name().to_owned();
         let name_clone = name.clone();
-        let default_timeout = Duration::from_secs(5);
-        let timeout = timeout.unwrap_or(default_timeout);
+        // `None` comes from the periodic sweep / post-update checks.  Honour
+        // the process-wide cap (default 3000ms) instead of the old hardcoded
+        // 5s so a dead node cannot stall a round.  The manual API paths pass
+        // an explicit `Some(timeout)` and are unaffected.
+        let timeout = timeout.unwrap_or(self.hc_timeout);
 
         let dns_resolver = self.dns_resolver.clone();
         let tester = async move {
