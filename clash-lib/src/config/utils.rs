@@ -1,6 +1,29 @@
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use std::{fmt::Display, str::FromStr};
+
+/// A setting that accepts either one value or a list of them.
+///
+/// Used by `dns.nameserver-policy`, where both
+/// `'+.example.com': 'https://1.1.1.1/dns-query'` and the list form must
+/// parse. Rejecting the list form meant a policy could only ever name a single
+/// upstream, so there was no failover even when the kernel's `batch_exchange`
+/// already races several clients via `select_ok`.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(untagged)]
+pub enum StringOrList {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl StringOrList {
+    pub fn into_vec(self) -> Vec<String> {
+        match self {
+            Self::One(v) => vec![v],
+            Self::Many(v) => v,
+        }
+    }
+}
 
 pub fn deserialize_download_urls<'de, D>(
     deserializer: D,

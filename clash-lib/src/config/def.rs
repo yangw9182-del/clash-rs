@@ -718,8 +718,17 @@ pub struct DNS {
     pub default_nameserver: Vec<String>,
     /// Proxy server nameservers, used to resolve proxy server hostnames
     pub proxy_server_nameserver: Vec<String>,
-    /// Lookup domains via specific nameservers
-    pub nameserver_policy: HashMap<String, String>,
+    /// Lookup domains via specific nameservers.
+    ///
+    /// Each entry accepts a single upstream or a list of them. The list form is
+    /// not cosmetic: `EnhancedResolver::batch_exchange` races every client of a
+    /// matched pattern with `select_ok`, so naming two independent resolvers is
+    /// real failover. With the previous `String`-only type a split-horizon
+    /// private zone could be pinned to exactly one upstream — a single point of
+    /// failure that no config could work around (2026-12-12: the router's
+    /// provider zone had two healthy DoH endpoints, but only the first was ever
+    /// queried).
+    pub nameserver_policy: HashMap<String, super::utils::StringOrList>,
     /// Configure EDNS Client Subnet information to send with upstream queries
     pub edns_client_subnet: Option<EdnsClientSubnet>,
     /// When true, upstream DNS queries from `nameserver`, `fallback` and

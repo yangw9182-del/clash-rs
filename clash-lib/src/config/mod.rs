@@ -5,3 +5,4 @@ mod tunnel;
 mod utils;
 pub use def::DNSListen;
 pub use internal::{InternalConfig as RuntimeConfig, *};
+pub use utils::StringOrList;

@@ -201,9 +201,14 @@ dns:
 
   # Route specific domain lookups to specific nameservers.
   # Same fragment parameters (proxy=, interface=) apply to values here too.
+  # A value may also be a list: every listed upstream is queried in parallel and
+  # the first answer wins, so a list is real failover rather than decoration.
   nameserver-policy:
     "+.internal.corp.com": "10.0.0.1"
     "www.baidu.com": "114.114.114.114"
+    "+.dual.example.com":
+      - "10.0.0.2"
+      - "https://10.0.0.3/dns-query"
 
   # Nameservers used only for resolving proxy server hostnames (must be IPs).
   # These also support the proxy= fragment to route through an outbound.

@@ -308,7 +308,7 @@ impl EnhancedResolver {
                         domain.as_str(),
                         Arc::new(
                             make_clients(
-                                vec![ns.to_owned()],
+                                ns.to_owned(),
                                 Some(default_resolver.clone()),
                                 outbounds.clone(),
                                 edns_client_subnet.clone(),
@@ -1607,7 +1607,7 @@ mod tests {
         };
 
         let mut nameserver_policy = HashMap::new();
-        nameserver_policy.insert("policy.example.com".to_string(), ns_policy);
+        nameserver_policy.insert("policy.example.com".to_string(), vec![ns_policy]);
 
         let config = Config {
             enable: true,
@@ -1642,5 +1642,68 @@ mod tests {
 
         let matched = resolver.match_policy(&req);
         assert!(matched.is_some(), "should match policy nameserver");
+    }
+
+    /// A policy entry naming two upstreams has to produce two clients, because
+    /// `batch_exchange` racing them is the entire point of allowing a list. One
+    /// client here means the second upstream is dead weight in the config.
+    #[tokio::test]
+    async fn test_nameserver_policy_list_builds_all_clients() {
+        use crate::app::dns::config::{Config, DNSNetMode, NameServer};
+        use std::collections::HashMap;
+        use tempfile::tempdir;
+        let temp_dir = tempdir().unwrap();
+        let cache_store = crate::app::profile::ThreadSafeCacheFile::new(
+            temp_dir.path().join("cache.db").to_str().unwrap(),
+            false,
+        );
+
+        let ns = |ip: &str| NameServer {
+            net: DNSNetMode::Udp,
+            host: url::Host::Ipv4(ip.parse().unwrap()),
+            port: 53,
+            interface: None,
+            proxy: None,
+        };
+
+        let config = Config {
+            enable: true,
+            default_nameserver: vec![ns("1.1.1.1")],
+            nameserver: vec![ns("1.1.1.1")],
+            fallback: vec![],
+            nameserver_policy: HashMap::from([(
+                "+.policy.example".to_string(),
+                vec![ns("8.8.8.8"), ns("9.9.9.9")],
+            )]),
+            ..Default::default()
+        };
+
+        let resolver = EnhancedResolver::new(
+            config,
+            cache_store,
+            None,
+            Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+            None,
+        )
+        .await;
+
+        let mut req = hickory_proto::op::Message::query();
+        let mut query = hickory_proto::op::Query::new();
+        let name = rr::Name::from_str_relaxed("www.policy.example")
+            .unwrap()
+            .append_domain(&rr::Name::root())
+            .unwrap();
+        query.set_name(name);
+        query.set_query_type(rr::RecordType::A);
+        req.add_query(query);
+
+        let matched = resolver
+            .match_policy(&req)
+            .expect("policy should match the subdomain");
+        assert_eq!(
+            matched.len(),
+            2,
+            "both policy upstreams must become clients"
+        );
     }
 }
