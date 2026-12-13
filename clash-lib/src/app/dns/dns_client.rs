@@ -22,8 +22,12 @@ use hickory_proto::{
     },
 };
 use rustls::{ClientConfig, pki_types::ServerName};
-use tokio::{sync::RwLock, task::JoinHandle};
-use tracing::{info, instrument, trace, warn};
+use tokio::{
+    sync::RwLock,
+    task::{JoinHandle, Id as TaskId},
+    time::timeout,
+};
+use tracing::{info, instrument, warn};
 
 use crate::{
     Error,
@@ -271,8 +275,23 @@ impl Display for DnsConfig {
     }
 }
 
+/// Upper bound for one DNS request, including the wait for a response on an
+/// already established stream.
+///
+/// DoH servers close idle HTTP/2 connections (observed: 50-60s on the private
+/// resolvers). The h2 driver only notices the FIN when it writes, so a send can
+/// be handed a half-closed connection and then wait forever. Without a bound
+/// here the caller sees no reply at all instead of a retryable error.
+///
+/// Kept at 4s so that a failed attempt plus the retry in `exchange` still fits
+/// inside the 10s budget of `batch_exchange`.
+const DNS_REQUEST_TIMEOUT: Duration = Duration::from_secs(4);
+
+/// The concrete client type used for every non-DHCP transport.
+type DNSClient = client::Client<DnsRuntimeProvider>;
+
 struct Inner {
-    c: Option<client::Client<DnsRuntimeProvider>>,
+    c: Option<DNSClient>,
     bg_handle: Option<JoinHandle<()>>,
 }
 
@@ -557,6 +576,84 @@ impl Debug for DnsClient {
     }
 }
 
+impl DnsClient {
+    /// Borrow a usable client together with the id of the background task
+    /// driving it, establishing a new connection when the cached one is gone or
+    /// its background task has finished.
+    async fn ensure_client(&self) -> anyhow::Result<(DNSClient, Option<TaskId>)> {
+        {
+            let inner = self.inner.read().await;
+            if let (Some(c), Some(bg)) = (&inner.c, &inner.bg_handle) {
+                if !bg.is_finished() {
+                    return Ok((c.clone(), Some(bg.id())));
+                }
+            }
+        }
+
+        // Rebuilding stays under the write lock so a burst of queries at
+        // startup performs one handshake, not one per query.
+        let mut inner = self.inner.write().await;
+        let alive = inner.c.is_some()
+            && inner.bg_handle.as_ref().is_some_and(|bg| !bg.is_finished());
+        if !alive {
+            let had_client = inner.c.is_some();
+            let (client, bg) = self.rebuild_with_retries().await?;
+            if let Some(dead) = inner.bg_handle.take() {
+                dead.abort();
+            }
+            inner.c.replace(client);
+            inner.bg_handle.replace(bg);
+            if had_client {
+                warn!(
+                    "dns client background task is finished, likely connection \
+                     closed, restarting a new one"
+                );
+            } else {
+                info!("initializing dns client: {}", &self.cfg);
+            }
+        }
+        Ok((
+            inner.c.clone().expect("client set above"),
+            inner.bg_handle.as_ref().map(JoinHandle::id),
+        ))
+    }
+
+    /// Forget the cached connection if `bg` is still the one driving it.
+    ///
+    /// Aborting the background task is what actually closes the half-dead
+    /// socket; leaving the client in place would make the next query wait on
+    /// the same dead connection again.
+    async fn discard_client_if_current(&self, bg: Option<TaskId>) {
+        let mut inner = self.inner.write().await;
+        if inner.bg_handle.as_ref().map(JoinHandle::id) == bg {
+            if let Some(dead) = inner.bg_handle.take() {
+                dead.abort();
+            }
+            inner.c = None;
+        }
+    }
+
+    /// Send one request and wait for the first answer, bounded by
+    /// [`DNS_REQUEST_TIMEOUT`] so a dead stream surfaces as an error.
+    ///
+    /// The DoH arm already has a per-request timeout in its stream; this outer
+    /// one also covers the UDP/TCP/DoT arms and any future sender that forgets.
+    async fn send_once(
+        &self,
+        req: DnsRequest,
+        client: DNSClient,
+    ) -> anyhow::Result<Message> {
+        let response: op::DnsResponse =
+            timeout(DNS_REQUEST_TIMEOUT, client.send(req).first_answer())
+                .await
+                .map_err(|_| {
+                    anyhow!("dns request timed out after {:?}", DNS_REQUEST_TIMEOUT)
+                })?
+                .map_err(|x| Error::DNSError(x.to_string()))?;
+        Ok(response.into_message())
+    }
+}
+
 #[async_trait]
 impl Client for DnsClient {
     fn id(&self) -> String {
@@ -565,41 +662,6 @@ impl Client for DnsClient {
 
     #[instrument(skip(msg), level = "trace")]
     async fn exchange(&self, msg: &Message) -> anyhow::Result<Message> {
-        let need_initialize = {
-            let inner = self.inner.read().await;
-            inner.c.is_none()
-                || inner.bg_handle.as_ref().is_none_or(|bg| bg.is_finished())
-        };
-        if need_initialize {
-            let mut inner = self.inner.write().await;
-
-            match &inner.bg_handle {
-                Some(bg) => {
-                    if bg.is_finished() {
-                        warn!(
-                            "dns client background task is finished, likely \
-                             connection closed, restarting a new one"
-                        );
-                        let (client, bg) = self.rebuild_with_retries().await?;
-                        inner.c.replace(client);
-                        inner.bg_handle.replace(bg);
-                    } else {
-                        trace!(
-                            "dns client background task is still running, reusing \
-                             existing connection"
-                        );
-                    }
-                }
-                _ => {
-                    // initializing client
-                    info!("initializing dns client: {}", &self.cfg);
-                    let (client, bg) = self.rebuild_with_retries().await?;
-                    inner.c.replace(client);
-                    inner.bg_handle.replace(bg);
-                }
-            }
-        }
-
         let mut outbound = msg.clone();
         self.apply_edns_client_subnet(&mut outbound);
 
@@ -607,17 +669,25 @@ impl Client for DnsClient {
         if req.metadata.id == 0 {
             req.metadata.id = rand::random::<u16>();
         }
-        self.inner
-            .read()
-            .await
-            .c
-            .as_ref()
-            .unwrap()
-            .send(req)
-            .first_answer()
-            .await
-            .map_err(|x| Error::DNSError(x.to_string()).into())
-            .map(|x: op::DnsResponse| x.into_message())
+
+        let (client, bg_id) = self.ensure_client().await?;
+
+        // A single retry: the failure mode here is a connection the server
+        // already closed, so the very next attempt is made on a fresh socket.
+        // Measured on the router, an immediate re-query succeeded every time.
+        match self.send_once(req.clone(), client).await {
+            Ok(response) => Ok(response),
+            Err(e) => {
+                warn!(
+                    "{}: dns request failed ({e:#}), dropping connection and \
+                     retrying once",
+                    self.id()
+                );
+                self.discard_client_if_current(bg_id).await;
+                let (client, _) = self.ensure_client().await?;
+                self.send_once(req, client).await
+            }
+        }
     }
 }
 
@@ -715,7 +785,7 @@ async fn dns_stream_builder(
                     tls::NoHostnameTlsVerifier::new(),
                 ));
             }
-            let stream = HttpsClientStream::builder(
+            let mut builder = HttpsClientStream::builder(
                 Arc::new(tls_config),
                 DnsRuntimeProvider::new(
                     proxy.clone(),
@@ -724,10 +794,15 @@ async fn dns_stream_builder(
                     *fw_mark,
                     rule_dispatch.clone(),
                 ),
-            )
-            .build(*addr, host.to_string().into(), "/dns-query".into())
-            .await
-            .map_err(|x| Error::DNSError(x.to_string()))?;
+            );
+            // The h2 driver only reports a closed connection once it tries to
+            // write, so without this a send can sit on a half-dead connection
+            // until the server's TCP retransmit budget runs out.
+            builder.request_timeout(DNS_REQUEST_TIMEOUT);
+            let stream = builder
+                .build(*addr, host.to_string().into(), "/dns-query".into())
+                .await
+                .map_err(|x| Error::DNSError(x.to_string()))?;
 
             let (x, y) = client::Client::<DnsRuntimeProvider>::from_sender(stream);
             Ok((x, tokio::spawn(y)))
