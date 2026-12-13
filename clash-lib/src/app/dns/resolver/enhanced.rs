@@ -402,7 +402,12 @@ impl EnhancedResolver {
         }
     }
 
-    /// guaranteed to return at least 1 IP address when Ok
+    /// Query the upstreams for `record_type`.
+    ///
+    /// An empty vector means the upstream answered but had no record of that
+    /// type (NODATA / NXDOMAIN) — that is a valid, negative answer and must
+    /// not be turned into an error, or the client would get SERVFAIL instead
+    /// of the truth.
     async fn lookup_ip(
         &self,
         host: &str,
@@ -419,11 +424,7 @@ impl EnhancedResolver {
         m.metadata.recursion_desired = true;
 
         let result = self.exchange(&m).await?;
-        let ip_list = EnhancedResolver::ip_list_of_message(&result);
-        if ip_list.is_empty() {
-            return Err(anyhow!("no record for hostname: {}", host));
-        }
-        Ok(ip_list)
+        Ok(EnhancedResolver::ip_list_of_message(&result))
     }
 
     #[instrument(skip_all, level = "trace")]
@@ -719,9 +720,10 @@ impl ClashResolver for EnhancedResolver {
         }
 
         match self.lookup_ip(host, rr::RecordType::A).await {
-            Ok(result) => match result.choose(&mut rand::rng()).unwrap() {
-                net::IpAddr::V4(v4) => Ok(Some(*v4)),
-                _ => unreachable!("invalid IP family"),
+            Ok(result) => match result.choose(&mut rand::rng()) {
+                Some(net::IpAddr::V4(v4)) => Ok(Some(*v4)),
+                Some(_) => unreachable!("invalid IP family"),
+                None => Ok(None),
             },
             Err(e) => Err(e),
         }
@@ -752,9 +754,10 @@ impl ClashResolver for EnhancedResolver {
         }
 
         match self.lookup_ip(host, rr::RecordType::AAAA).await {
-            Ok(result) => match result.choose(&mut rand::rng()).unwrap() {
-                net::IpAddr::V6(v6) => Ok(Some(*v6)),
-                _ => unreachable!("invalid IP family"),
+            Ok(result) => match result.choose(&mut rand::rng()) {
+                Some(net::IpAddr::V6(v6)) => Ok(Some(*v6)),
+                Some(_) => unreachable!("invalid IP family"),
+                None => Ok(None),
             },
 
             Err(e) => Err(e),

@@ -69,7 +69,7 @@ where
     async fn handle<H: ResponseHandler>(
         &self,
         request: &Request,
-        mut response_handle: H,
+        response_handle: &mut H,
     ) -> Result<ResponseInfo, DNSError> {
         if request.metadata.op_code != OpCode::Query {
             return Err(DNSError::InvalidOpQuery(format!(
@@ -172,7 +172,7 @@ where
     async fn handle_request<R: ResponseHandler, T: Time>(
         &self,
         request: &Request,
-        response_handle: R,
+        mut response_handle: R,
     ) -> ResponseInfo {
         debug!(
             "got dns request [{}][{:?}][{:?}] from {}",
@@ -182,19 +182,41 @@ where
             request.src()
         );
 
-        self.handle(request, response_handle)
-            .await
-            .unwrap_or_else(|e| {
+        match self.handle(request, &mut response_handle).await {
+            Ok(info) => info,
+            Err(e) => {
                 debug!("dns request error: {}", e);
+                // Returning a header alone is not enough: hickory's server
+                // only serialises what a handler hands to `send_response`, so
+                // an error return used to leave the client waiting for a reply
+                // that never came (a 5s dead TCP read, or nothing at all over
+                // UDP). Answer SERVFAIL explicitly instead.
                 let mut metadata =
                     Metadata::response_from_request(&request.metadata);
                 metadata.response_code = ResponseCode::ServFail;
-                Header {
-                    metadata,
-                    counts: HeaderCounts::default(),
+                metadata.recursion_available = true;
+
+                let resp = MessageResponseBuilder::from_message_request(request)
+                    .build_no_records(metadata);
+                match response_handle.send_response(resp).await {
+                    Ok(info) => info,
+                    Err(send_err) => {
+                        debug!(
+                            "failed to send SERVFAIL to {}: {}",
+                            request.src(),
+                            send_err
+                        );
+                        Header {
+                            metadata: Metadata::response_from_request(
+                                &request.metadata,
+                            ),
+                            counts: HeaderCounts::default(),
+                        }
+                        .into()
+                    }
                 }
-                .into()
-            })
+            }
+        }
     }
 }
 
