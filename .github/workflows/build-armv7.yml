@@ -78,11 +78,23 @@ jobs:
       - name: cargo test compile (clash-lib unit tests)
         # Compiling the tests is what catches "method is never used" and
         # dead-code/feature-gating mistakes in #[cfg(test)] blocks.  Running
-        # them is left to ci.yml on master; here we only need them to build.
+        # the whole suite needs fixtures the router feature set omits, so only
+        # the url-test module is actually executed below.
         run: |
           cargo test --locked -p clash-lib --lib --no-run \
             --no-default-features \
             --features ring
+
+      - name: Run url-test unit tests
+        # These assert the node-switching rules (adaptive tolerance rounds,
+        # tolerance floor, traffic skip, circuit breaker), including the
+        # environment-driven off switches added for the router.  Scoped by name
+        # filter so unimplemented fixtures elsewhere cannot mask a regression.
+        run: |
+          cargo test --locked -p clash-lib --lib \
+            --no-default-features \
+            --features ring \
+            -- urltest::tests --nocapture
 
   build-armv7:
     name: Build ${{ 'armv7-unknown-linux-musleabihf' }}
