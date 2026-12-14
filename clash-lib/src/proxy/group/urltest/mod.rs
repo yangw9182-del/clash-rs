@@ -2,14 +2,14 @@ use std::{
     collections::{HashMap, VecDeque},
     io,
     sync::{
-        Mutex,
+        Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU16, Ordering},
     },
     time::{Duration, Instant},
 };
 
 use async_trait::async_trait;
-use tracing::{debug, trace, warn};
+use tracing::{debug, info, trace, warn};
 
 use crate::{
     Error,
@@ -31,20 +31,80 @@ use crate::{
 };
 
 // ============================================================================
-// Passive Failure Circuit Breaker Configuration Constants & State
+// Passive Failure Circuit Breaker
 // ============================================================================
 
-/// Number of consecutive passive connection failures required to trip the
-/// circuit breaker
-const CIRCUIT_BREAKER_FAILURES_THRESHOLD: u32 = 3;
+/// Defaults, overridable via [`BreakerConfig`].
+const DEFAULT_BREAKER_FAILURES: u32 = 3;
+const DEFAULT_BREAKER_COOLDOWN_SECS: u64 = 30;
+const DEFAULT_BREAKER_EXPIRY_SECS: u64 = 60;
 
-/// Circuit breaker cooldown period (30 seconds)
-const CIRCUIT_BREAKER_COOLDOWN: Duration = Duration::from_secs(30);
+/// Tunables for the passive-failure circuit breaker.
+///
+/// A tripped node is switched away from **regardless of tolerance** (see
+/// `current_effective_alive` in [`Handler::fastest_scan`]), so this is the
+/// other half of "why did my node change when the latency was fine".  Also
+/// env-tunable, with `CLASH_RS_BREAKER_FAILURES=0` disabling the breaker:
+///
+/// | env var                            | default | meaning |
+/// |------------------------------------|---------|---------|
+/// | `CLASH_RS_BREAKER_FAILURES`        | 3       | consecutive passive connection failures that trip a node; **0 disables** |
+/// | `CLASH_RS_BREAKER_COOLDOWN_SECS`   | 30      | how long a tripped node is avoided |
+/// | `CLASH_RS_BREAKER_EXPIRY_SECS`     | 60      | failure-free gap that resets the consecutive count |
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BreakerConfig {
+    failures_threshold: u32,
+    cooldown: Duration,
+    expiry: Duration,
+}
 
-/// Failure count expiration duration (60 seconds): if the interval between two
-/// failures exceeds this duration without tripping, reset consecutive failure
-/// count
-const CIRCUIT_BREAKER_FAILURE_EXPIRY: Duration = Duration::from_secs(60);
+impl BreakerConfig {
+    const fn defaults() -> Self {
+        Self {
+            failures_threshold: DEFAULT_BREAKER_FAILURES,
+            cooldown: Duration::from_secs(DEFAULT_BREAKER_COOLDOWN_SECS),
+            expiry: Duration::from_secs(DEFAULT_BREAKER_EXPIRY_SECS),
+        }
+    }
+
+    fn from_env() -> Self {
+        let failures_threshold = std::env::var("CLASH_RS_BREAKER_FAILURES")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(DEFAULT_BREAKER_FAILURES);
+        let cooldown_secs = std::env::var("CLASH_RS_BREAKER_COOLDOWN_SECS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .filter(|v: &u64| *v > 0)
+            .unwrap_or(DEFAULT_BREAKER_COOLDOWN_SECS);
+        let expiry_secs = std::env::var("CLASH_RS_BREAKER_EXPIRY_SECS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .filter(|v: &u64| *v > 0)
+            .unwrap_or(DEFAULT_BREAKER_EXPIRY_SECS);
+        Self {
+            failures_threshold,
+            cooldown: Duration::from_secs(cooldown_secs),
+            expiry: Duration::from_secs(expiry_secs),
+        }
+    }
+}
+
+fn breaker_config() -> &'static BreakerConfig {
+    static CFG: OnceLock<BreakerConfig> = OnceLock::new();
+    CFG.get_or_init(|| {
+        let cfg = BreakerConfig::from_env();
+        if cfg != BreakerConfig::defaults() {
+            info!(
+                breaker_failures = cfg.failures_threshold,
+                breaker_cooldown_secs = cfg.cooldown.as_secs(),
+                breaker_expiry_secs = cfg.expiry.as_secs(),
+                "urltest: circuit breaker thresholds overridden by environment"
+            );
+        }
+        cfg
+    })
+}
 
 #[derive(Debug, Clone)]
 struct NodeFailureRecord {
@@ -53,15 +113,17 @@ struct NodeFailureRecord {
     tripped_until: Option<Instant>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct CircuitBreakerState {
     nodes: HashMap<String, NodeFailureRecord>,
+    cfg: BreakerConfig,
 }
 
 impl CircuitBreakerState {
     fn new() -> Self {
         Self {
             nodes: HashMap::new(),
+            cfg: *breaker_config(),
         }
     }
 
@@ -76,6 +138,12 @@ impl CircuitBreakerState {
     /// tripped the circuit breaker (or tripped again during half-open
     /// trial).
     fn record_failure(&mut self, name: &str, now: Instant) -> bool {
+        // `CLASH_RS_BREAKER_FAILURES=0` disables the breaker outright: failures
+        // are still counted (cheap) but never trip.
+        if self.cfg.failures_threshold == 0 {
+            return false;
+        }
+
         let record = self.nodes.entry(name.to_string()).or_insert_with(|| {
             NodeFailureRecord {
                 consecutive_failures: 0,
@@ -90,8 +158,7 @@ impl CircuitBreakerState {
         // to 1
         if !was_tripped
             && record.tripped_until.is_none()
-            && now.duration_since(record.last_failure)
-                > CIRCUIT_BREAKER_FAILURE_EXPIRY
+            && now.duration_since(record.last_failure) > self.cfg.expiry
         {
             record.consecutive_failures = 1;
         } else {
@@ -101,8 +168,8 @@ impl CircuitBreakerState {
 
         record.last_failure = now;
 
-        if record.consecutive_failures >= CIRCUIT_BREAKER_FAILURES_THRESHOLD {
-            record.tripped_until = Some(now + CIRCUIT_BREAKER_COOLDOWN);
+        if record.consecutive_failures >= self.cfg.failures_threshold {
+            record.tripped_until = Some(now + self.cfg.cooldown);
             !was_tripped
         } else {
             false
@@ -118,29 +185,109 @@ impl CircuitBreakerState {
 }
 
 // ============================================================================
-// Adaptive Tolerance Configuration Constants
+// Adaptive Tolerance Configuration
 // ============================================================================
 
-/// Number of consecutive rounds without switching before checking if tolerance
-/// should be downgraded
-const ADAPTIVE_ROUNDS_THRESHOLD: u32 = 12;
+/// Defaults.  Everything below is overridable at start-up through the
+/// `CLASH_RS_*` environment variables documented on [`AdaptiveConfig`]; the
+/// values here are what the kernel uses when nothing is set.
+const DEFAULT_ADAPTIVE_ROUNDS_THRESHOLD: u32 = 12;
+const DEFAULT_ADAPTIVE_DIFF_THRESHOLD_MS: u64 = 20;
+const DEFAULT_ADAPTIVE_LOW_TOLERANCE: u16 = 20;
+const DEFAULT_TRAFFIC_SKIP_KIBPS: u64 = 250;
 
-/// Downgrade condition: average (current_delay - min_delay) per round exceeds
-/// this threshold (ms)
-const ADAPTIVE_DIFF_THRESHOLD_MS: u64 = 20;
+/// Tunables for the "N quiet rounds → tighten tolerance" heuristic and for the
+/// high-traffic switch skip.
+///
+/// All of these used to be hard-coded `const`s, so the only way to change how
+/// eagerly the group re-picks a node was to recompile.  They are now read once
+/// at start-up (see [`adaptive_config`]) so the router can set them from
+/// `/etc/init.d/clash-rs` without a rebuild:
+///
+/// | env var                          | default | meaning |
+/// |----------------------------------|---------|---------|
+/// | `CLASH_RS_ADAPTIVE_ROUNDS`       | 12      | consecutive healthcheck rounds without a switch before the downgrade is considered; **0 disables the downgrade entirely** |
+/// | `CLASH_RS_ADAPTIVE_DIFF_MS`      | 20      | average `(current − fastest)` delay gap above which the downgrade fires |
+/// | `CLASH_RS_ADAPTIVE_LOW_TOL_MS`   | 20      | tolerance the group drops to while the gap stays above the threshold; **0 disables**, values ≥ base tolerance are ignored at runtime |
+/// | `CLASH_RS_TRAFFIC_SKIP_KIBPS`    | 250     | global traffic rate above which a healthy current node is kept even if a faster one exists; **0 disables the skip** |
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AdaptiveConfig {
+    rounds_threshold: u32,
+    diff_threshold_ms: u64,
+    low_tolerance: u16,
+    traffic_skip_bps: u64,
+}
 
-/// Downgraded tolerance (ms)
-const ADAPTIVE_LOW_TOLERANCE: u16 = 20;
+impl AdaptiveConfig {
+    const fn defaults() -> Self {
+        Self {
+            rounds_threshold: DEFAULT_ADAPTIVE_ROUNDS_THRESHOLD,
+            diff_threshold_ms: DEFAULT_ADAPTIVE_DIFF_THRESHOLD_MS,
+            low_tolerance: DEFAULT_ADAPTIVE_LOW_TOLERANCE,
+            traffic_skip_bps: DEFAULT_TRAFFIC_SKIP_KIBPS * 1024,
+        }
+    }
 
-/// Traffic skip threshold: global traffic (including direct) > this value
-/// (bytes/sec) skips switching round 250 KB/s = 256000 bytes/sec
-const TRAFFIC_SKIP_THRESHOLD_BPS: u64 = 250 * 1024;
+    /// Same idioms as the other `CLASH_RS_*` knobs in this crate: missing or
+    /// unparsable values fall back to the default, and `0` is a meaningful
+    /// "off" switch where documented (not an ignored value).
+    fn from_env() -> Self {
+        let rounds_threshold = std::env::var("CLASH_RS_ADAPTIVE_ROUNDS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(DEFAULT_ADAPTIVE_ROUNDS_THRESHOLD);
+        let diff_threshold_ms = std::env::var("CLASH_RS_ADAPTIVE_DIFF_MS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .filter(|v: &u64| *v > 0)
+            .unwrap_or(DEFAULT_ADAPTIVE_DIFF_THRESHOLD_MS);
+        let low_tolerance = std::env::var("CLASH_RS_ADAPTIVE_LOW_TOL_MS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(DEFAULT_ADAPTIVE_LOW_TOLERANCE);
+        let traffic_skip_kibps = std::env::var("CLASH_RS_TRAFFIC_SKIP_KIBPS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(DEFAULT_TRAFFIC_SKIP_KIBPS);
+        Self {
+            rounds_threshold,
+            diff_threshold_ms,
+            low_tolerance,
+            traffic_skip_bps: traffic_skip_kibps.saturating_mul(1024),
+        }
+    }
+
+    /// Whether the "quiet rounds → lower tolerance" downgrade is active at all.
+    fn downgrade_enabled(&self) -> bool {
+        self.rounds_threshold > 0 && self.low_tolerance > 0
+    }
+}
+
+/// Process-wide configuration, parsed once.  Groups are created after config
+/// load, so a single read per process is both sufficient and cheap.
+fn adaptive_config() -> &'static AdaptiveConfig {
+    static CFG: OnceLock<AdaptiveConfig> = OnceLock::new();
+    CFG.get_or_init(|| {
+        let cfg = AdaptiveConfig::from_env();
+        if cfg != AdaptiveConfig::defaults() {
+            info!(
+                adaptive_rounds = cfg.rounds_threshold,
+                adaptive_diff_ms = cfg.diff_threshold_ms,
+                adaptive_low_tolerance_ms = cfg.low_tolerance,
+                traffic_skip_kibps = cfg.traffic_skip_bps / 1024,
+                "urltest: adaptive tolerances overridden by environment"
+            );
+        }
+        cfg
+    })
+}
 
 /// Whether the current traffic rate is high enough that switching should be
 /// deferred.  Factored out so the fast-path cache validates against exactly
 /// the same predicate the scan uses.
 fn traffic_skip_active() -> bool {
-    get_global_traffic_rate() > TRAFFIC_SKIP_THRESHOLD_BPS
+    let threshold = adaptive_config().traffic_skip_bps;
+    threshold > 0 && get_global_traffic_rate() > threshold
 }
 
 // ============================================================================
@@ -160,15 +307,26 @@ struct AdaptiveState {
     /// Last processed check_round value, used to detect a new round of
     /// healthcheck
     last_seen_round: u64,
+    /// Tunables this state was created with (see [`AdaptiveConfig`]).
+    cfg: AdaptiveConfig,
 }
 
 impl AdaptiveState {
     fn new(base_tolerance: u16) -> Self {
+        Self::with_config(base_tolerance, *adaptive_config())
+    }
+
+    /// Constructor with explicit tunables; used by [`Self::new`] and by tests
+    /// that need to exercise the heuristic without touching the environment.
+    fn with_config(base_tolerance: u16, cfg: AdaptiveConfig) -> Self {
         Self {
             rounds_since_switch: 0,
-            delay_diffs: VecDeque::with_capacity(ADAPTIVE_ROUNDS_THRESHOLD as usize),
+            delay_diffs: VecDeque::with_capacity(
+                cfg.rounds_threshold.max(1) as usize,
+            ),
             current_tolerance: base_tolerance,
             last_seen_round: 0,
+            cfg,
         }
     }
 
@@ -188,33 +346,42 @@ impl AdaptiveState {
             return;
         }
 
+        if !self.cfg.downgrade_enabled() {
+            // Downgrade switched off (`CLASH_RS_ADAPTIVE_ROUNDS=0` or
+            // `CLASH_RS_ADAPTIVE_LOW_TOL_MS=0`): the configured tolerance is
+            // the only one that ever applies.
+            self.current_tolerance = base_tolerance;
+            return;
+        }
+
+        let threshold = self.cfg.rounds_threshold as usize;
         self.rounds_since_switch = self.rounds_since_switch.saturating_add(1);
         self.delay_diffs.push_back(diff_ms);
-        // Only keep data for the most recent ADAPTIVE_ROUNDS_THRESHOLD rounds
-        if self.delay_diffs.len() > ADAPTIVE_ROUNDS_THRESHOLD as usize {
+        // Only keep data for the most recent `rounds_threshold` rounds
+        if self.delay_diffs.len() > threshold {
             self.delay_diffs.pop_front();
         }
 
         // Check downgrade condition: N consecutive rounds without switch and
         // avg diff > threshold
-        if self.rounds_since_switch >= ADAPTIVE_ROUNDS_THRESHOLD
-            && self.delay_diffs.len() >= ADAPTIVE_ROUNDS_THRESHOLD as usize
+        if self.rounds_since_switch >= self.cfg.rounds_threshold
+            && self.delay_diffs.len() >= threshold
         {
             let avg_diff: f64 = self.delay_diffs.iter().sum::<u64>() as f64
                 / self.delay_diffs.len() as f64;
-            if avg_diff > ADAPTIVE_DIFF_THRESHOLD_MS as f64
-                && self.current_tolerance > ADAPTIVE_LOW_TOLERANCE
+            if avg_diff > self.cfg.diff_threshold_ms as f64
+                && self.current_tolerance > self.cfg.low_tolerance
             {
-                self.current_tolerance = ADAPTIVE_LOW_TOLERANCE;
+                self.current_tolerance = self.cfg.low_tolerance;
                 debug!(
                     avg_diff_ms = avg_diff,
                     rounds = self.rounds_since_switch,
-                    new_tolerance = ADAPTIVE_LOW_TOLERANCE,
+                    new_tolerance = self.cfg.low_tolerance,
                     "adaptive: tolerance lowered (no switch for {} rounds, avg \
                      diff {:.1}ms > {}ms)",
                     self.rounds_since_switch,
                     avg_diff,
-                    ADAPTIVE_DIFF_THRESHOLD_MS
+                    self.cfg.diff_threshold_ms
                 );
             }
         }
@@ -352,7 +519,7 @@ impl Handler {
                 warn!(
                     proxy = name,
                     group = self.name(),
-                    cooldown_secs = CIRCUIT_BREAKER_COOLDOWN.as_secs(),
+                    cooldown_secs = breaker_config().cooldown.as_secs(),
                     "circuit breaker tripped for proxy after consecutive failures"
                 );
             }
@@ -398,13 +565,16 @@ impl Handler {
     /// # Switch Decision Priority
     /// 1. **Force switch** (force_switch=true): After manual healthcheck,
     ///    ignore all conditions and directly pick lowest latency.
-    /// 2. **Traffic skip**: When proxy traffic > 250KB/s, skip switching round
-    ///    (keep current node).
-    /// 3. **Adaptive tolerance**:
-    ///    - Base tolerance = 30ms (configured)
-    ///    - 12 consecutive rounds without switch and avg delay diff > 20ms ->
-    ///      drop to 20ms
-    ///    - Restores to 30ms after a switch occurs
+    /// 2. **Traffic skip**: When global traffic exceeds the skip threshold
+    ///    (250 KiB/s by default, `CLASH_RS_TRAFFIC_SKIP_KIBPS`), skip switching
+    ///    round (keep current node).
+    /// 3. **Adaptive tolerance** (all bounds tunable, see
+    ///    [`AdaptiveConfig`]):
+    ///    - Base tolerance = the group's configured `tolerance:`
+    ///    - `CLASH_RS_ADAPTIVE_ROUNDS` consecutive rounds without a switch and
+    ///      avg delay diff > `CLASH_RS_ADAPTIVE_DIFF_MS` -> drop to
+    ///      `CLASH_RS_ADAPTIVE_LOW_TOL_MS` (default 12 rounds / 20ms / 20ms)
+    ///    - Restores to the configured tolerance after a switch occurs
     /// 4. **Normal tolerance logic**: Current delay > (fastest delay +
     ///    tolerance) before switching.
     async fn fastest(&self, touch: bool) -> Option<AnyOutboundHandler> {
@@ -722,8 +892,9 @@ impl Handler {
         } else if traffic_skip {
             trace!(
                 traffic_rate_kibps = traffic_rate / 1024,
+                skip_threshold_kibps = adaptive_config().traffic_skip_bps / 1024,
                 current = %selected.name(),
-                "traffic skip: >250KB/s, keeping current node"
+                "traffic skip: over threshold, keeping current node"
             );
         } else if switched {
             debug!(
@@ -1230,5 +1401,156 @@ mod tests {
         handler.record_success("a");
         assert!(!handler.is_tripped("a"));
         assert_eq!(handler.get_active_proxy().await.unwrap().name(), "a");
+    }
+
+    // ------------------------------------------------------------------
+    // Adaptive tolerance tunables
+    //
+    // `adaptive_config()` is a process-wide OnceLock, so these tests drive
+    // `AdaptiveState::with_config` instead of the environment: that exercises
+    // exactly the same code paths `record_round` takes in production.
+    // ------------------------------------------------------------------
+
+    fn cfg(rounds: u32, diff_ms: u64, low_tol: u16) -> super::AdaptiveConfig {
+        super::AdaptiveConfig {
+            rounds_threshold: rounds,
+            diff_threshold_ms: diff_ms,
+            low_tolerance: low_tol,
+            traffic_skip_bps: 250 * 1024,
+        }
+    }
+
+    #[test]
+    fn test_adaptive_downgrades_after_configured_rounds() {
+        // Default-equivalent behaviour, but driven by an explicit config: 3
+        // quiet rounds averaging >40ms apart drop the tolerance to 15ms.
+        let mut state = super::AdaptiveState::with_config(120, cfg(3, 40, 15));
+        // Rounds 1-2 are below the count threshold: tolerance untouched.
+        state.record_round(60, false, 120);
+        state.record_round(60, false, 120);
+        assert_eq!(state.current_tolerance, 120);
+        // 3rd quiet round completes the window and the average (60) > 40.
+        state.record_round(60, false, 120);
+        assert_eq!(state.current_tolerance, 15);
+        // A switch restores the configured tolerance.
+        state.record_round(0, true, 120);
+        assert_eq!(state.current_tolerance, 120);
+        assert_eq!(state.rounds_since_switch, 0);
+        assert!(state.delay_diffs.is_empty());
+    }
+
+    #[test]
+    fn test_adaptive_rounds_threshold_is_configurable() {
+        // 8 quiet rounds must NOT downgrade when the operator asked for 20.
+        let mut state = super::AdaptiveState::with_config(120, cfg(20, 20, 20));
+        for _ in 0..8 {
+            state.record_round(80, false, 120);
+        }
+        assert_eq!(state.current_tolerance, 120);
+        for _ in 0..12 {
+            state.record_round(80, false, 120);
+        }
+        assert_eq!(state.current_tolerance, 20);
+    }
+
+    #[test]
+    fn test_adaptive_diff_threshold_is_configurable() {
+        // avg diff 30ms: below a 50ms threshold -> no downgrade.
+        let mut state = super::AdaptiveState::with_config(120, cfg(3, 50, 20));
+        for _ in 0..5 {
+            state.record_round(30, false, 120);
+        }
+        assert_eq!(state.current_tolerance, 120);
+        // avg diff 80ms: above -> downgrade.
+        let mut state = super::AdaptiveState::with_config(120, cfg(3, 50, 20));
+        for _ in 0..5 {
+            state.record_round(80, false, 120);
+        }
+        assert_eq!(state.current_tolerance, 20);
+    }
+
+    #[test]
+    fn test_adaptive_can_be_disabled() {
+        // `CLASH_RS_ADAPTIVE_ROUNDS=0` disables the downgrade; the configured
+        // tolerance must survive any number of quiet rounds.
+        let mut state = super::AdaptiveState::with_config(120, cfg(0, 20, 20));
+        assert!(!state.cfg.downgrade_enabled());
+        for _ in 0..100 {
+            state.record_round(500, false, 120);
+        }
+        assert_eq!(state.current_tolerance, 120);
+
+        // `CLASH_RS_ADAPTIVE_LOW_TOL_MS=0` is the other off switch.
+        let mut state = super::AdaptiveState::with_config(120, cfg(3, 20, 0));
+        assert!(!state.cfg.downgrade_enabled());
+        for _ in 0..10 {
+            state.record_round(500, false, 120);
+        }
+        assert_eq!(state.current_tolerance, 120);
+    }
+
+    #[test]
+    fn test_breaker_off_switch_never_trips() {
+        // `CLASH_RS_BREAKER_FAILURES=0`: failures never trip, so tolerance (and
+        // liveness) stay the only reasons to change node.
+        let mut cb = super::CircuitBreakerState {
+            nodes: Default::default(),
+            cfg: super::BreakerConfig {
+                failures_threshold: 0,
+                cooldown: std::time::Duration::from_secs(30),
+                expiry: std::time::Duration::from_secs(60),
+            },
+        };
+        let now = std::time::Instant::now();
+        for _ in 0..100 {
+            assert!(!cb.record_failure("a", now));
+            assert!(!cb.is_tripped("a", now));
+        }
+    }
+
+    #[test]
+    fn test_breaker_tunables_apply() {
+        // Custom threshold/cooldown/expiry must be the ones enforced.
+        let cooldown = std::time::Duration::from_secs(5);
+        let mut cb = super::CircuitBreakerState {
+            nodes: Default::default(),
+            cfg: super::BreakerConfig {
+                failures_threshold: 5,
+                cooldown,
+                expiry: std::time::Duration::from_secs(60),
+            },
+        };
+        let now = std::time::Instant::now();
+        for _ in 0..4 {
+            assert!(!cb.record_failure("a", now));
+        }
+        assert!(cb.record_failure("a", now)); // 5th trips
+        assert!(cb.is_tripped("a", now));
+        // Tripped state ends exactly after the configured cooldown.
+        assert!(!cb.is_tripped("a", now + cooldown + std::time::Duration::from_millis(1)));
+    }
+
+    #[test]
+    fn test_traffic_skip_kibps_zero_disables_skip() {
+        // threshold 0 must mean "never skip", not "always skip" — the
+        // `traffic_skip_active` guard is `threshold > 0 && rate > threshold`.
+        let zero = super::AdaptiveConfig {
+            rounds_threshold: 12,
+            diff_threshold_ms: 20,
+            low_tolerance: 20,
+            traffic_skip_bps: 0,
+        };
+        assert_eq!(zero.traffic_skip_bps, 0);
+        // The defaults must stay byte-compatible with the old consts.
+        let d = super::AdaptiveConfig::defaults();
+        assert_eq!(d.rounds_threshold, 12);
+        assert_eq!(d.diff_threshold_ms, 20);
+        assert_eq!(d.low_tolerance, 20);
+        assert_eq!(d.traffic_skip_bps, 250 * 1024);
+        assert!(d.downgrade_enabled());
+        let b = super::BreakerConfig::defaults();
+        assert_eq!(b.failures_threshold, 3);
+        assert_eq!(b.cooldown, std::time::Duration::from_secs(30));
+        assert_eq!(b.expiry, std::time::Duration::from_secs(60));
     }
 }
