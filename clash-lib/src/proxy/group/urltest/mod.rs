@@ -1212,27 +1212,31 @@ mod tests {
             proxy_manager.clone(),
         );
 
-        assert_eq!(handler.get_active_proxy().await.unwrap().name(), "b");
+        // `fastest(true)` (touch) rather than `get_active_proxy()`: the hot-path
+        // cache keys on `check_round`, and `report_delay` does not bump it — in
+        // production the healthcheck round does, but here the delays are
+        // injected directly, so a cached decision would mask every update.
+        assert_eq!(handler.fastest(true).await.unwrap().name(), "b");
 
         proxy_manager
             .report_delay("a", true, Duration::from_millis(40))
             .await;
-        assert_eq!(handler.get_active_proxy().await.unwrap().name(), "b");
+        assert_eq!(handler.fastest(true).await.unwrap().name(), "b");
 
         proxy_manager
             .report_delay("a", true, Duration::from_millis(20))
             .await;
-        assert_eq!(handler.get_active_proxy().await.unwrap().name(), "a");
+        assert_eq!(handler.fastest(true).await.unwrap().name(), "a");
 
         proxy_manager
             .report_delay("a", false, Duration::from_millis(20))
             .await;
-        assert_eq!(handler.get_active_proxy().await.unwrap().name(), "b");
+        assert_eq!(handler.fastest(true).await.unwrap().name(), "b");
 
         proxy_manager
             .report_delay("b", false, Duration::from_millis(50))
             .await;
-        assert_eq!(handler.get_active_proxy().await.unwrap().name(), "a");
+        assert_eq!(handler.fastest(true).await.unwrap().name(), "a");
     }
 
     #[tokio::test]
