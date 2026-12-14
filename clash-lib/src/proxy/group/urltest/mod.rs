@@ -1194,6 +1194,8 @@ mod tests {
             let proxies = proxies.clone();
             move || proxies.clone()
         });
+        // `fastest(true)` asks the provider to refresh its node list.
+        provider.expect_touch().returning(|| ());
 
         let proxy_manager = ProxyManager::new(Arc::new(NoopResolver), None);
         proxy_manager
