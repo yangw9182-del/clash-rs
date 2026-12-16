@@ -210,6 +210,20 @@ impl ThreadSafeCacheFile {
         self.0.write().await.set_host_to_ip(host, ip);
     }
 
+    /// Insert both directions of a fake-IP pair under one lock.
+    ///
+    /// Allocating an address used to write the reverse table first
+    /// (`put_by_ip`) and the forward table second (`pub_by_host`).  Between
+    /// those two calls the tables are asymmetric, and `enforce_fake_ip_limit`
+    /// sees the freshly written reverse entry as a dangling one and deletes
+    /// it — so every newly allocated fake IP ended up with no reverse mapping.
+    /// A client connecting more than a few seconds after resolving (the
+    /// reverse-lookup LRU only lives 3s) then hit the "plain IP" path in the
+    /// dispatcher and sat in the 10s connect timeout.
+    pub async fn set_fake_ip_pair(&self, ip: &str, host: &str) {
+        self.0.write().await.set_fake_ip_pair(ip, host);
+    }
+
     pub async fn get_fake_ip(&self, ip_or_host: &str) -> Option<String> {
         self.0.write().await.get_fake_ip(ip_or_host)
     }
@@ -327,6 +341,41 @@ impl CacheFile {
 
     pub fn set_host_to_ip(&mut self, host: &str, ip: &str) {
         self.db.host_to_ip.insert(host.to_string(), ip.to_string());
+        self.age.touch(host);
+        self.enforce_fake_ip_limit();
+    }
+
+    /// Insert a complete fake-IP pair under one lock and run the eviction
+    /// pass once, after both directions are visible.
+    ///
+    /// `put_by_ip` + `pub_by_host` used to be two separate calls: the first
+    /// wrote `ip_to_host`, the second wrote `host_to_ip`, and the symmetry
+    /// repair inside `enforce_fake_ip_limit` ran in between.  Whenever the two
+    /// tables happened to differ in length at that moment it deleted the
+    /// just-written reverse entry as an orphan, so the allocator handed out
+    /// addresses that no longer resolved back to a hostname.  The dispatcher
+    /// then had nothing to reverse-lookup and dialed the fake address as if it
+    /// were real, which can only end in the 10s connect timeout.
+    pub fn set_fake_ip_pair(&mut self, ip: &str, host: &str) {
+        // Drop stale partners first, mirroring `InMemStore::insert_pair`: a
+        // host re-allocated to a new address must not keep its old reverse
+        // mapping, and an address reused for another host must not keep
+        // pointing at the previous one.
+        if let Some(old_ip) = self.db.host_to_ip.insert(host.to_string(), ip.to_string()) {
+            if old_ip != ip
+                && self.db.ip_to_host.get(old_ip.as_str()).map(String::as_str) == Some(host)
+            {
+                self.db.ip_to_host.remove(old_ip.as_str());
+            }
+        }
+        if let Some(old_host) = self.db.ip_to_host.insert(ip.to_string(), host.to_string()) {
+            if old_host != host
+                && self.db.host_to_ip.get(old_host.as_str()).map(String::as_str) == Some(ip)
+            {
+                self.db.host_to_ip.remove(old_host.as_str());
+                self.age.forget(&old_host);
+            }
+        }
         self.age.touch(host);
         self.enforce_fake_ip_limit();
     }
@@ -564,5 +613,72 @@ mod tests {
         age.seed_from_db(&db);
         assert_eq!(age.by_host.len(), 1);
         assert!(age.by_host.contains_key("x.com"));
+    }
+
+    /// The very first allocation into an empty table must keep both halves of
+    /// the pair: writing them in two separate calls let the symmetry pass in
+    /// `enforce_fake_ip_limit` delete the reverse entry as an orphan, leaving
+    /// the host resolvable forward but never back to a hostname.
+    #[test]
+    fn first_pair_after_flush_keeps_both_directions() {
+        let mut cache = cache_with(Db::empty(), 4096);
+        cache.set_fake_ip_pair("198.18.0.2", "example.com");
+        assert_eq!(
+            cache.db.host_to_ip.get("example.com").map(String::as_str),
+            Some("198.18.0.2")
+        );
+        assert_eq!(
+            cache.db.ip_to_host.get("198.18.0.2").map(String::as_str),
+            Some("example.com")
+        );
+
+        // A second allocation lands on an already-balanced table.
+        cache.set_fake_ip_pair("198.18.0.3", "example.net");
+        assert_eq!(
+            cache.db.ip_to_host.get("198.18.0.3").map(String::as_str),
+            Some("example.net")
+        );
+        assert_eq!(cache.db.host_to_ip.len(), 2);
+        assert_eq!(cache.db.ip_to_host.len(), 2);
+    }
+
+    /// Reusing a hostname or an address must not leave a ghost partner.
+    #[test]
+    fn reusing_a_host_or_ip_drops_the_old_partner() {
+        let mut cache = cache_with(Db::empty(), 4096);
+        cache.set_fake_ip_pair("198.18.0.2", "a.com");
+        cache.set_fake_ip_pair("198.18.0.3", "a.com");
+        assert!(!cache.db.ip_to_host.contains_key("198.18.0.2"));
+        assert_eq!(cache.db.host_to_ip.len(), 1);
+        assert_eq!(cache.db.ip_to_host.len(), 1);
+
+        cache.set_fake_ip_pair("198.18.0.3", "b.com");
+        assert!(!cache.db.host_to_ip.contains_key("a.com"));
+        assert_eq!(
+            cache.db.ip_to_host.get("198.18.0.3").map(String::as_str),
+            Some("b.com")
+        );
+    }
+
+    /// Records the bug the pair-write fixes: inserting the two directions in
+    /// two separate calls (what `FileStore` used to do) lets the symmetry pass
+    /// delete the reverse entry, so the fake IP can no longer be resolved back
+    /// to `a.com`.  `set_fake_ip_pair` must not do that.
+    #[test]
+    fn two_step_write_loses_the_reverse_entry_pair_write_keeps_it() {
+        let mut stepwise = cache_with(Db::empty(), 4096);
+        stepwise.set_ip_to_host("198.18.0.2", "a.com");
+        stepwise.set_host_to_ip("a.com", "198.18.0.2");
+        assert!(
+            !stepwise.db.ip_to_host.contains_key("198.18.0.2"),
+            "two-step write is exactly the regression this test pins"
+        );
+
+        let mut paired = cache_with(Db::empty(), 4096);
+        paired.set_fake_ip_pair("198.18.0.2", "a.com");
+        assert!(
+            paired.db.ip_to_host.contains_key("198.18.0.2"),
+            "atomic write keeps the reverse entry"
+        );
     }
 }
