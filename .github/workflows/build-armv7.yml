@@ -96,6 +96,24 @@ jobs:
             --features ring \
             -- urltest::tests --nocapture
 
+      - name: Run fake-IP unit tests
+        # The fake-IP pool and its persisted table are what makes a stale
+        # client answer (in-pool address, mapping gone) possible at all, and
+        # `profile::tests` pins the eviction order down.  Both are pure
+        # in-memory, so they run under the same feature set as above.
+        run: |
+          cargo test --locked -p clash-lib --lib \
+            --no-default-features \
+            --features ring \
+            -- fakeip::tests --nocapture
+
+      - name: Run cache/eviction unit tests
+        run: |
+          cargo test --locked -p clash-lib --lib \
+            --no-default-features \
+            --features ring \
+            -- profile::tests --nocapture
+
   build-armv7:
     name: Build ${{ 'armv7-unknown-linux-musleabihf' }}
     needs: check
