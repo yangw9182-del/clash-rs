@@ -610,8 +610,22 @@ async fn reverse_lookup(
         crate::session::SocksAddr::Ip(socket_addr) => {
             if resolver.fake_ip_enabled() {
                 let ip = socket_addr.ip();
-                if resolver.is_fake_ip(ip).await {
-                    trace!("looking up fake ip: {}", socket_addr.ip());
+                // Any address inside the fake-IP pool must only ever be
+                // reached through a reverse lookup.  When the mapping has
+                // been evicted (capacity/TTL) or the client is reusing an
+                // answer from an earlier run, the address is still in the
+                // pool but we no longer know which host it stood for.
+                //
+                // Previously such an address fell through to the "plain IP"
+                // branch and was handed to the outbound as a literal
+                // destination.  No upstream server can live in 198.18.0.0/15,
+                // so the dial could only sit there until the 10s connect
+                // timeout expired — which the user experiences as "I click
+                // download and nothing happens for ten-plus seconds".
+                //
+                // Failing immediately instead lets the client see a reset and
+                // re-resolve, which costs one DNS query and no waiting.
+                if resolver.fake_ip_in_range(ip) {
                     let host = resolver.reverse_lookup(ip).await;
                     match host {
                         Some(host) => match (host, socket_addr.port()).try_into() {
@@ -622,7 +636,15 @@ async fn reverse_lookup(
                             }
                         },
                         None => {
-                            error!("failed to reverse lookup fake ip: {}", ip);
+                            // Expected for a stale/evicted mapping, so this
+                            // is a warning with context rather than an error
+                            // with none: the client is told to try again.
+                            warn!(
+                                "stale fake ip {}:{} has no mapping left, \
+                                 dropping so the client retries DNS",
+                                ip,
+                                socket_addr.port()
+                            );
                             return None;
                         }
                     }

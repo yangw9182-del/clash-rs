@@ -122,6 +122,16 @@ pub trait ClashResolver: Sync + Send {
     async fn is_fake_ip(&self, ip: std::net::IpAddr) -> bool;
     fn fake_ip_enabled(&self) -> bool;
 
+    /// Whether `ip` lies inside the fake-IP pool even if it currently has no
+    /// mapping.  Used by the dispatcher to reject stale/evicted fake IPs
+    /// immediately instead of handing them to an outbound as a literal
+    /// destination (which can only time out).  Default `false` for resolvers
+    /// that have no fake-IP pool.
+    fn fake_ip_in_range(&self, ip: std::net::IpAddr) -> bool {
+        let _ = ip;
+        false
+    }
+
     fn ipv6(&self) -> bool;
     fn set_ipv6(&self, enable: bool);
 

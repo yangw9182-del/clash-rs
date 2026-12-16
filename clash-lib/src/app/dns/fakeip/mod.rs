@@ -116,20 +116,36 @@ impl FakeDns {
         ip.is_ipv4() && self.store.exist(ip).await
     }
 
-    pub async fn is_fake_ip(&mut self, ip: net::IpAddr) -> bool {
+    /// Whether `ip` falls inside the fake-IP pool, whether or not a mapping
+    /// still exists for it.
+    ///
+    /// The dispatcher needs both halves separately.  `is_fake_ip` answers
+    /// "is this a *live* fake IP", which is the wrong question for a client
+    /// that is reusing an address whose mapping has since been evicted: the
+    /// address is still inside the pool, so it can never be a real upstream
+    /// server, but the reverse lookup will miss.  Dialing such an address
+    /// only burns the 10s connect timeout before the client retries.
+    ///
+    /// Broadcast/multicast members of the range are excluded here too, so a
+    /// directed broadcast (e.g. 198.18.0.255 for the /24 TUN subnet) is not
+    /// mistaken for a stale allocation.
+    pub fn range_contains(&self, ip: net::IpAddr) -> bool {
         let net::IpAddr::V4(v4) = ip else {
             return false;
         };
-        // Broadcast and multicast addresses are never allocated as fake IPs.
         if v4.is_broadcast() || v4.is_multicast() {
             return false;
         }
+        self.ipnet.contains(&ip)
+    }
+
+    pub async fn is_fake_ip(&mut self, ip: net::IpAddr) -> bool {
         // Only IPs that are both within the fake-IP range *and* have actually
         // been allocated in the store should be treated as fake IPs.  This
         // prevents directed-broadcast addresses (e.g. 198.18.0.255 for the
         // /24 TUN subnet) that fall inside the wider fake-IP /16 range from
         // triggering a failed reverse-lookup in the dispatcher.
-        self.ipnet.contains(&ip) && self.store.exist(ip).await
+        self.range_contains(ip) && self.store.exist(ip).await
     }
 
     #[allow(dead_code)]
@@ -373,6 +389,17 @@ mod tests {
             !pool.is_fake_ip(unallocated).await,
             "unallocated in-range IP must not be treated as a fake IP"
         );
+
+        // ...but it IS in range: that is what lets the dispatcher reject a
+        // stale/evicted allocation immediately instead of dialing it.
+        assert!(pool.range_contains(unallocated));
+        assert!(pool.range_contains(allocated));
+        // Out-of-range addresses stay ordinary.
+        assert!(!pool.range_contains("1.1.1.1".parse().unwrap()));
+        // Directed broadcast / multicast are not stale allocations.
+        assert!(!pool.range_contains(directed_broadcast));
+        assert!(!pool.range_contains(multicast));
+        assert!(!pool.range_contains(global_broadcast));
     }
 
     #[tokio::test]

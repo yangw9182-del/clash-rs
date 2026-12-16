@@ -68,6 +68,28 @@ struct FakeIpAge {
 }
 
 impl FakeIpAge {
+    /// Adopt every host already present in the on-disk table.
+    ///
+    /// Without this the age map starts empty after each restart while the
+    /// table is still full, so the capacity pass has no oldest entry to fall
+    /// back on and ends up evicting whichever host it just inserted — every
+    /// new domain then gets an address whose mapping is already gone, and the
+    /// client's connection to it can only time out.
+    ///
+    /// All loaded hosts share one timestamp: the file carries no per-entry
+    /// age, so "equally old" is the honest answer.  Order then follows the
+    /// file, which makes eviction deterministic instead of random.
+    fn seed_from_db(&mut self, db: &Db) {
+        if !self.by_host.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        for host in db.host_to_ip.keys() {
+            self.by_host.insert(host.clone(), now);
+            self.order.push_back(host.clone());
+        }
+    }
+
     fn touch(&mut self, host: &str) {
         if self.by_host.insert(host.to_string(), Instant::now()).is_none() {
             self.order.push_back(host.to_string());
@@ -273,7 +295,11 @@ impl CacheFile {
             store_selected,
             fake_ip_capacity: cap,
             fake_ip_ttl: fake_ip_ttl(),
-            age: FakeIpAge::default(),
+            age: {
+                let mut age = FakeIpAge::default();
+                age.seed_from_db(&db);
+                age
+            },
         }
     }
 
@@ -479,4 +505,61 @@ fn trim_to_cap(db: &mut Db, cap: usize) -> usize {
         );
     }
     dropped
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn db_with(hosts: &[&str]) -> Db {
+        let mut db = Db::empty();
+        for (i, h) in hosts.iter().enumerate() {
+            let ip = format!("198.18.0.{}", i + 2);
+            db.host_to_ip.insert((*h).to_string(), ip.clone());
+            db.ip_to_host.insert(ip, (*h).to_string());
+        }
+        db
+    }
+
+    /// Build a `CacheFile` around an in-memory table (no disk access).
+    fn cache_with(db: Db, cap: usize) -> CacheFile {
+        let mut cache = CacheFile::new("", false);
+        cache.db = db;
+        cache.fake_ip_capacity = cap;
+        cache.age = FakeIpAge::default();
+        cache.age.seed_from_db(&cache.db);
+        cache
+    }
+
+    /// A full on-disk table must seed the age map, otherwise the first insert
+    /// after a restart evicts the entry it just wrote (capacity pass finds no
+    /// oldest host and falls back to `keys().next()`).
+    #[test]
+    fn seed_from_db_makes_the_newest_insert_survive_a_full_table() {
+        let mut cache = cache_with(db_with(&["a.com", "b.com", "c.com"]), 3);
+
+        cache.set_host_to_ip("d.com", "198.18.0.9");
+
+        assert_eq!(cache.db.host_to_ip.len(), 3);
+        assert!(
+            cache.db.host_to_ip.contains_key("d.com"),
+            "the just-inserted host must not be the eviction victim"
+        );
+        assert_eq!(
+            cache.db.host_to_ip.get("a.com").map(String::as_str),
+            Some("198.18.0.2"),
+            "oldest seeded host is evicted first"
+        );
+        assert!(!cache.db.ip_to_host.contains_key("198.18.0.2"));
+    }
+
+    #[test]
+    fn seed_from_db_is_a_noop_when_age_is_already_populated() {
+        let mut age = FakeIpAge::default();
+        age.touch("x.com");
+        let db = db_with(&["a.com", "b.com"]);
+        age.seed_from_db(&db);
+        assert_eq!(age.by_host.len(), 1);
+        assert!(age.by_host.contains_key("x.com"));
+    }
 }

@@ -70,6 +70,9 @@ pub struct EnhancedResolver {
     proxy_server_domains: Option<trie::StringTrie<bool>>,
 
     fake_dns: Option<ThreadSafeFakeDns>,
+    /// Pool range for fake-IP mode, kept lock-free for the dispatcher's
+    /// stale-allocation check.  `None` when fake-IP is disabled.
+    fake_ip_range: Option<ipnet::IpNet>,
     /// Shared handle to the fake-IP skip filter built alongside `fake_dns`.
     /// Immutable after construction, so stats need no lock.
     fake_ip_filter: Option<Arc<fakeip::FilterSet>>,
@@ -118,6 +121,7 @@ impl EnhancedResolver {
             proxy_server_domains: None,
 
             fake_dns: None,
+            fake_ip_range: None,
             fake_ip_filter: None,
 
             reverse_lookup_cache: None,
@@ -178,6 +182,7 @@ impl EnhancedResolver {
             proxy_server_domains: None,
 
             fake_dns: None,
+            fake_ip_range: None,
             fake_ip_filter: None,
 
             reverse_lookup_cache: None,
@@ -346,6 +351,11 @@ impl EnhancedResolver {
             },
 
             fake_ip_filter,
+            fake_ip_range: if matches!(cfg.enhance_mode, DNSMode::FakeIp) {
+                Some(cfg.fake_ip_range)
+            } else {
+                None
+            },
 
             proxy_resolver,
             proxy_server_domains: proxy_server_domains_trie,
@@ -840,6 +850,23 @@ impl ClashResolver for EnhancedResolver {
 
         let mut fake_dns = self.fake_dns.as_ref().unwrap().write().await;
         fake_dns.is_fake_ip(ip).await
+    }
+
+    fn fake_ip_in_range(&self, ip: std::net::IpAddr) -> bool {
+        // The pool range is fixed for the lifetime of the resolver, so it is
+        // kept as a plain field instead of living behind `fake_dns`'s async
+        // lock — this method is called on the dispatch hot path and must not
+        // await or block on a writer.
+        let Some(range) = self.fake_ip_range else {
+            return false;
+        };
+        let net::IpAddr::V4(v4) = ip else {
+            return false;
+        };
+        if v4.is_broadcast() || v4.is_multicast() {
+            return false;
+        }
+        range.contains(&ip)
     }
 
     async fn reverse_lookup(&self, ip: net::IpAddr) -> Option<String> {
