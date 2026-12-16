@@ -77,14 +77,21 @@ impl FakeIpAge {
     /// client's connection to it can only time out.
     ///
     /// All loaded hosts share one timestamp: the file carries no per-entry
-    /// age, so "equally old" is the honest answer.  Order then follows the
-    /// file, which makes eviction deterministic instead of random.
+    /// age, so "equally old" is the honest answer.  Order is alphabetical so
+    /// eviction is deterministic instead of following HashMap iteration
+    /// order (which is randomised per process).
     fn seed_from_db(&mut self, db: &Db) {
         if !self.by_host.is_empty() {
             return;
         }
         let now = Instant::now();
-        for host in db.host_to_ip.keys() {
+        // `Db` holds HashMaps, whose iteration order is randomised per
+        // process.  Sorting gives a stable order across restarts, so two
+        // runs of the same cache file evict the same host first instead of a
+        // different random one each boot.
+        let mut hosts: Vec<&String> = db.host_to_ip.keys().collect();
+        hosts.sort();
+        for host in hosts {
             self.by_host.insert(host.clone(), now);
             self.order.push_back(host.clone());
         }
