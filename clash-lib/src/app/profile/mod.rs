@@ -597,7 +597,7 @@ mod tests {
     fn seed_from_db_makes_the_newest_insert_survive_a_full_table() {
         let mut cache = cache_with(db_with(&["a.com", "b.com", "c.com"]), 3);
 
-        cache.set_host_to_ip("d.com", "198.18.0.9");
+        cache.set_fake_ip_pair("198.18.0.9", "d.com");
 
         assert_eq!(cache.db.host_to_ip.len(), 3);
         assert!(
