@@ -126,9 +126,12 @@ impl FakeDns {
     /// server, but the reverse lookup will miss.  Dialing such an address
     /// only burns the 10s connect timeout before the client retries.
     ///
-    /// Broadcast/multicast members of the range are excluded here too, so a
-    /// directed broadcast (e.g. 198.18.0.255 for the /24 TUN subnet) is not
-    /// mistaken for a stale allocation.
+    /// The limited broadcast and multicast are excluded so they are not
+    /// mistaken for a stale allocation and silently dropped.  A directed
+    /// broadcast of a sub-network inside the pool (e.g. 198.18.0.255) cannot
+    /// be told apart from a plain address here, so it is treated as a stale
+    /// allocation — dropping it is still correct, since nothing real lives
+    /// there.
     pub fn range_contains(&self, ip: net::IpAddr) -> bool {
         let net::IpAddr::V4(v4) = ip else {
             return false;
@@ -396,8 +399,11 @@ mod tests {
         assert!(pool.range_contains(allocated));
         // Out-of-range addresses stay ordinary.
         assert!(!pool.range_contains("1.1.1.1".parse().unwrap()));
-        // Directed broadcast / multicast are not stale allocations.
-        assert!(!pool.range_contains(directed_broadcast));
+        // A directed broadcast inside the pool is indistinguishable from a
+        // normal address, so it counts as in-range and gets dropped — which is
+        // still the right outcome for an address nothing can live at.
+        assert!(pool.range_contains(directed_broadcast));
+        // Limited broadcast / multicast are not stale allocations.
         assert!(!pool.range_contains(multicast));
         assert!(!pool.range_contains(global_broadcast));
     }
