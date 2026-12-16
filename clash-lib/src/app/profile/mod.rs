@@ -604,12 +604,12 @@ mod tests {
             cache.db.host_to_ip.contains_key("d.com"),
             "the just-inserted host must not be the eviction victim"
         );
-        assert_eq!(
-            cache.db.host_to_ip.get("a.com").map(String::as_str),
-            Some("198.18.0.2"),
-            "oldest seeded host is evicted first"
+        assert!(
+            !cache.db.host_to_ip.contains_key("a.com"),
+            "oldest seeded host (alphabetically first) is evicted first"
         );
         assert!(!cache.db.ip_to_host.contains_key("198.18.0.2"));
+        assert!(cache.db.ip_to_host.contains_key("198.18.0.9"));
     }
 
     #[test]
