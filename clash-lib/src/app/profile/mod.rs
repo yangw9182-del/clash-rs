@@ -290,16 +290,18 @@ impl CacheFile {
             );
         }
 
+        // Seed recency from the table we just loaded: `db` is moved below, and
+        // an empty age map over a full table makes the capacity pass evict the
+        // entry it just inserted.
+        let mut age = FakeIpAge::default();
+        age.seed_from_db(&db);
+
         Self {
             db,
             store_selected,
             fake_ip_capacity: cap,
             fake_ip_ttl: fake_ip_ttl(),
-            age: {
-                let mut age = FakeIpAge::default();
-                age.seed_from_db(&db);
-                age
-            },
+            age,
         }
     }
 
@@ -527,7 +529,8 @@ mod tests {
         cache.db = db;
         cache.fake_ip_capacity = cap;
         cache.age = FakeIpAge::default();
-        cache.age.seed_from_db(&cache.db);
+        let seeded = cache.db.clone();
+        cache.age.seed_from_db(&seeded);
         cache
     }
 
