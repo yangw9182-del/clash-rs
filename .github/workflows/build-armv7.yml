@@ -196,7 +196,14 @@ jobs:
           # userland.  Let LLVM emit NEON/VFPv4 code for every crate instead
           # of baseline ARMv7, and keep the release profile at opt-level=3
           # (see workspace Cargo.toml).
-          RUSTFLAGS: "-C link-arg=-lgcc -C target-cpu=cortex-a7 -C target-feature=+neon,+vfp3,+vfp4"
+          #
+          # `-Zcrate-attr=feature(stdarch_arm_neon_intrinsics)`: enabling the
+          # `neon` target feature makes crates that gate NEON code on
+          # `cfg(target_feature = "neon")` (e.g. simd-adler32 0.3.9) actually
+          # compile their `core::arch::arm` intrinsics; on rustc 1.99 those
+          # intrinsics are still behind an unstable feature gate, and
+          # RUSTC_BOOTSTRAP=1 is already set at the workflow level.
+          RUSTFLAGS: "-C link-arg=-lgcc -C target-cpu=cortex-a7 -C target-feature=+neon,+vfp3,+vfp4 -Zcrate-attr=feature(stdarch_arm_neon_intrinsics)"
         run: |
           cross build --locked --release \
             --target "$TARGET" \
