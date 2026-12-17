@@ -39,6 +39,34 @@ pub fn apply_tcp_options(s: &TcpStream) -> std::io::Result<()> {
     s.set_nodelay(true)
 }
 
+/// Default TCP dial timeout.  Was a hard-coded `Duration::from_secs(10)`.
+pub const DEFAULT_DIAL_TIMEOUT_SECS: u64 = 10;
+
+/// Parse `CLASH_RS_DIAL_TIMEOUT_MS` (milliseconds, must be ≥ 100).
+///
+/// The router sees batches of SYN loss upstream that surface as a flat 10s
+/// stall (the SYN retransmits at 1s / 3s / 7s, and the kernel gives up only
+/// when the dial timer fires).  Making the timer tunable lets the router cap
+/// that stall without a rebuild.  `0`, empty or unparsable values fall back to
+/// the default so a typo cannot turn the dial timeout into "instant fail".
+pub fn dial_timeout_from_env(value: Option<&str>) -> Duration {
+    value
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|ms| *ms >= 100)
+        .map(Duration::from_millis)
+        .unwrap_or(Duration::from_secs(DEFAULT_DIAL_TIMEOUT_SECS))
+}
+
+/// Dial timeout read once per process from `CLASH_RS_DIAL_TIMEOUT_MS`.
+/// See [`dial_timeout_from_env`] for the parsing rules.
+pub fn dial_timeout() -> Duration {
+    static TIMEOUT: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *TIMEOUT.get_or_init(|| {
+        let v = std::env::var("CLASH_RS_DIAL_TIMEOUT_MS").ok();
+        dial_timeout_from_env(v.as_deref())
+    })
+}
+
 #[instrument(skip(so_mark))]
 pub async fn new_tcp_stream(
     endpoint: SocketAddr,
@@ -82,7 +110,7 @@ pub async fn new_tcp_stream(
     socket.set_nonblocking(true)?;
 
     timeout(
-        Duration::from_secs(10),
+        dial_timeout(),
         TcpSocket::from_std_stream(socket.into()).connect(endpoint),
     )
     .await?
@@ -683,6 +711,33 @@ mod tests {
         assert_eq!(from, local);
         assert_eq!(&buf[..n], b"ping");
         Ok(())
+    }
+
+    #[test]
+    fn test_dial_timeout_from_env_defaults_and_clamps() {
+        use std::time::Duration;
+        // Missing / unparsable / too-small values all keep the 10s default so
+        // a typo cannot turn the dial into an instant failure.
+        for bad in [None, Some(""), Some("0"), Some("99"), Some("abc"), Some("-1")] {
+            assert_eq!(
+                super::dial_timeout_from_env(bad),
+                Duration::from_secs(super::DEFAULT_DIAL_TIMEOUT_SECS),
+                "input {bad:?} should fall back to the default"
+            );
+        }
+        assert_eq!(
+            super::dial_timeout_from_env(Some("2500")),
+            Duration::from_millis(2500)
+        );
+        assert_eq!(
+            super::dial_timeout_from_env(Some(" 4000 ")),
+            Duration::from_millis(4000)
+        );
+        assert_eq!(
+            super::dial_timeout_from_env(Some("100")),
+            Duration::from_millis(100),
+            "100ms is the smallest accepted value"
+        );
     }
 
     #[test]

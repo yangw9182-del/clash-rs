@@ -325,7 +325,26 @@ pub fn setup_default_crypto_provider() {
         }
         #[cfg(all(feature = "ring", not(feature = "aws-lc-rs")))]
         {
-            _ = rustls::crypto::ring::default_provider().install_default();
+            #[allow(unused_mut)]
+            let mut provider = rustls::crypto::ring::default_provider();
+            // On 32-bit ARM the ring ChaCha20-Poly1305 path uses NEON
+            // assembly while AES-GCM falls back to bitsliced vpaes + NEON
+            // GHASH (several times slower on Cortex-A7/A53).  The upstream
+            // server honours the client's cipher order, so put TLS1.3
+            // ChaCha20-Poly1305 first on arm.
+            #[cfg(target_arch = "arm")]
+            {
+                provider.cipher_suites.sort_by_key(|cs| {
+                    if cs.suite()
+                        == rustls::CipherSuite::TLS13_CHACHA20_POLY1305_SHA256
+                    {
+                        0
+                    } else {
+                        1
+                    }
+                });
+            }
+            _ = provider.install_default();
         }
     });
 }
