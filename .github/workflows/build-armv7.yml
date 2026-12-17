@@ -96,6 +96,16 @@ jobs:
             --features ring \
             -- urltest::tests --nocapture
 
+      - name: Run dial-timeout unit tests
+        # `CLASH_RS_DIAL_TIMEOUT_MS` is what lets the router cap the 10s TCP
+        # dial stall seen when upstream drops a batch of SYNs.  The parsing
+        # rules (0 / empty / unparsable / <100ms → default) are pinned here.
+        run: |
+          cargo test --locked -p clash-lib --lib \
+            --no-default-features \
+            --features ring \
+            -- socket_helpers::tests::test_dial_timeout --nocapture
+
       - name: Run fake-IP unit tests
         # The fake-IP pool and its persisted table are what makes a stale
         # client answer (in-pool address, mapping gone) possible at all, and
