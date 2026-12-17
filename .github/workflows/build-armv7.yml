@@ -192,18 +192,16 @@ jobs:
         # gcc driver that rustc invokes find it in its own libgcc directory.
         env:
           CLASH_DASHBOARD_PREBUILT: "1"
-          # The router has NEON/VFPv4 always available in its 32-bit ARMv7
-          # userland.  Let LLVM emit NEON/VFPv4 code for every crate instead
-          # of baseline ARMv7, and keep the release profile at opt-level=3
-          # (see workspace Cargo.toml).
-          #
-          # `-Zcrate-attr=feature(stdarch_arm_neon_intrinsics)`: enabling the
-          # `neon` target feature makes crates that gate NEON code on
-          # `cfg(target_feature = "neon")` (e.g. simd-adler32 0.3.9) actually
-          # compile their `core::arch::arm` intrinsics; on rustc 1.99 those
-          # intrinsics are still behind an unstable feature gate, and
-          # RUSTC_BOOTSTRAP=1 is already set at the workflow level.
-          RUSTFLAGS: "-C link-arg=-lgcc -C target-cpu=cortex-a7 -C target-feature=+neon,+vfp3,+vfp4 -Zcrate-attr=feature(stdarch_arm_neon_intrinsics)"
+          # The router is a Qualcomm IPQ5018 (Cortex-A7 class, VFPv4) running
+          # 32-bit ARMv7 userland.  Target cortex-a7 for scheduling/VFPv4
+          # instead of baseline ARMv7.  Do NOT add `+neon` globally: several
+          # crates gate code on `cfg(target_feature = "neon")` assuming
+          # aarch64 intrinsics (simd-adler32, xxhash-rust) and fail to build
+          # on armv7.  ring's own NEON asm (ChaCha20/Poly1305/GHASH) is
+          # compiled with `.fpu neon` and dispatched at runtime via
+          # getauxval(HWCAP_NEON), so it is unaffected by RUSTFLAGS.
+          # The release profile is opt-level=3 (see workspace Cargo.toml).
+          RUSTFLAGS: "-C link-arg=-lgcc -C target-cpu=cortex-a7"
         run: |
           cross build --locked --release \
             --target "$TARGET" \
