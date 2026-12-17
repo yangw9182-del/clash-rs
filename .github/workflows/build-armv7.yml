@@ -192,7 +192,11 @@ jobs:
         # gcc driver that rustc invokes find it in its own libgcc directory.
         env:
           CLASH_DASHBOARD_PREBUILT: "1"
-          RUSTFLAGS: "-C link-arg=-lgcc"
+          # The router has NEON/VFPv4 always available in its 32-bit ARMv7
+          # userland.  Let LLVM emit NEON/VFPv4 code for every crate instead
+          # of baseline ARMv7, and keep the release profile at opt-level=3
+          # (see workspace Cargo.toml).
+          RUSTFLAGS: "-C link-arg=-lgcc -C target-cpu=cortex-a7 -C target-feature=+neon,+vfp3,+vfp4"
         run: |
           cross build --locked --release \
             --target "$TARGET" \
