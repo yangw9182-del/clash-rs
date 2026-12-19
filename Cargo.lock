@@ -7566,7 +7566,7 @@ dependencies = [
 [[package]]
 name = "rustls"
 version = "0.23.46"
-source = "git+https://github.com/Watfaq/rustls.git?branch=watfaq%2F0.23.46#e2812c48a982a3db6a2abec62377ff7ff285046b"
+source = "git+https://github.com/yangw9182-del/rustls.git?branch=mem%2Fread-buf-max-wire#eefbe3fbf220369ad32f603c28fbd15a9a3de9bd"
 dependencies = [
  "aws-lc-rs",
  "log",
