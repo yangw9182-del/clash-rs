@@ -1,11 +1,19 @@
 use erased_serde::Serialize as ErasedSerialize;
-use std::{collections::HashMap, io, sync::Arc};
+use std::{
+    collections::HashMap,
+    io,
+    mem::MaybeUninit,
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll, ready},
+};
 
 use async_trait::async_trait;
 use bytes::{BufMut, BytesMut};
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio_util::sync::CancellationToken;
+use tokio::io::{
+    AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf, ReadHalf, WriteHalf,
+};
 use tracing::{debug, warn};
 
 use crate::{
@@ -23,7 +31,7 @@ use crate::{
 
 use super::{
     AnyStream, ConnectorType, DialWithConnector, HandlerCommonOptions,
-    OutboundHandler, OutboundType, PlainProxyAPIResponse,
+    OutboundHandler, OutboundType, PlainProxyAPIResponse, ProxyStream,
     utils::{GLOBAL_DIRECT_CONNECTOR, RemoteConnector},
 };
 mod datagram;
@@ -31,16 +39,30 @@ use datagram::OutboundDatagramAnytls;
 pub mod inbound;
 
 // AnyTLS frame command bytes (see the anytls protocol spec).
-const CMD_WASTE: u8 = 0;
+// WASTE(0), SYN(1), SETTINGS(4), UPDATE_PADDING_SCHEME(6) and
+// SERVER_SETTINGS(10) are not delivered to the application.
 const CMD_SYN: u8 = 1;
 const CMD_PSH: u8 = 2;
 const CMD_FIN: u8 = 3;
 const CMD_SETTINGS: u8 = 4;
 const CMD_ALERT: u8 = 5;
-const CMD_UPDATE_PADDING_SCHEME: u8 = 6;
-const CMD_SERVER_SETTINGS: u8 = 10;
 /// Stream ID used for our single-stream multiplexing.
 const STREAM_ID: u32 = 1;
+
+/// Builds the 7-byte AnyTLS frame header:
+/// `[cmd:1B][stream_id:4B][data_len:2B]` (big-endian).
+fn encode_header(command: u8, stream_id: u32, data_len: u16) -> [u8; 7] {
+    let sid = stream_id.to_be_bytes();
+    let len = data_len.to_be_bytes();
+    [command, sid[0], sid[1], sid[2], sid[3], len[0], len[1]]
+}
+
+/// Parses a 7-byte AnyTLS frame header into `(command, stream_id, data_len)`.
+fn decode_header(header: &[u8; 7]) -> (u8, u32, u16) {
+    let stream_id = u32::from_be_bytes([header[1], header[2], header[3], header[4]]);
+    let data_len = u16::from_be_bytes([header[5], header[6]]);
+    (header[0], stream_id, data_len)
+}
 
 /// Padding scheme advertised by this client: no padding on any packet.
 ///
@@ -51,9 +73,15 @@ const CLIENT_PADDING_SCHEME_MD5: &str = "47edb1f4ed8a99480bf416d178311f10";
 /// Default duplex buffer size (16KB). Can be overridden via
 /// `experimental.anytls-duplex-buffer-size` in config.
 pub(crate) const DEFAULT_DUPLEX_BUFFER_SIZE: usize = 16 * 1024;
-/// Default relay buffer size (4KB). Can be overridden via
+/// Maximum payload bytes in a single AnyTLS frame: one 16 KiB TLS plaintext
+/// record (16384 bytes) minus the 7-byte frame header. Keeping header and
+/// payload within a single record avoids splitting every frame across two
+/// TLS records.
+const MAX_FRAME_PAYLOAD: usize = 16 * 1024 - 7;
+/// Default relay buffer size (16377 bytes: one 16 KiB TLS record minus the
+/// 7-byte AnyTLS frame header). Can be overridden via
 /// `experimental.anytls-relay-buffer-size` in config.
-pub(crate) const DEFAULT_RELAY_BUFFER_SIZE: usize = 4 * 1024;
+pub(crate) const DEFAULT_RELAY_BUFFER_SIZE: usize = MAX_FRAME_PAYLOAD;
 
 /// Global buffer size configuration. Uses AtomicUsize so it can be
 /// updated on config reload (unlike OnceLock which is set-once).
@@ -95,6 +123,330 @@ pub(crate) fn duplex_buffer_size() -> usize {
 pub(crate) fn relay_buffer_size() -> usize {
     RELAY_BUFFER_SIZE_CONFIG.load(std::sync::atomic::Ordering::Acquire)
 }
+
+/// Discard buffer used when skipping frames that are not delivered to the
+/// application (control frames, unknown commands, frames for other streams).
+const DISCARD_BUF_SIZE: usize = 512;
+
+#[derive(Clone, Copy)]
+enum ReadPhase {
+    /// Reading the 7-byte frame header.
+    Header,
+    /// Skipping `remaining` bytes of a frame that is not delivered.
+    Discard { remaining: usize },
+    /// Delivering `remaining` bytes of a CMD_PSH payload.
+    Payload { remaining: usize },
+    /// A CMD_ALERT was received; return an error once already-delivered
+    /// bytes of this call have been returned.
+    Alert,
+    /// Peer sent CMD_FIN or closed the connection.
+    Eof,
+}
+
+/// Adapts the AnyTLS frame protocol directly onto the split TLS stream,
+/// without an intermediate duplex pipe or relay tasks.
+///
+/// Both halves share one `tokio::io::split` mutex, so read and write polls
+/// performed sequentially from a single owner (e.g. `copy_bidirectional`)
+/// cannot deadlock: every poll either completes or releases the mutex.
+struct AnyTlsStream {
+    name: String,
+    reader: ReadHalf<AnyStream>,
+    writer: WriteHalf<AnyStream>,
+    read_phase: ReadPhase,
+    /// Header assembly buffer; `hdr[..hdr_len]` is valid.
+    hdr: [u8; 7],
+    hdr_len: usize,
+    /// Largest payload placed in one outgoing PSH frame. Never above one TLS
+    /// record minus the frame header.
+    max_payload: usize,
+    /// Outgoing frame staged for writing; `out[out_pos..]` is unsent.
+    out: Vec<u8>,
+    out_pos: usize,
+    fin_queued: bool,
+    shutdown_done: bool,
+}
+
+impl AnyTlsStream {
+    fn new(
+        name: String,
+        reader: ReadHalf<AnyStream>,
+        writer: WriteHalf<AnyStream>,
+    ) -> Self {
+        Self {
+            name,
+            reader,
+            writer,
+            read_phase: ReadPhase::Header,
+            hdr: [0u8; 7],
+            hdr_len: 0,
+            max_payload: relay_buffer_size().clamp(1, MAX_FRAME_PAYLOAD),
+            out: Vec::new(),
+            out_pos: 0,
+            fin_queued: false,
+            shutdown_done: false,
+        }
+    }
+
+    /// Phase after a frame whose payload will not be delivered.
+    fn skip_phase(len: usize) -> ReadPhase {
+        if len == 0 {
+            ReadPhase::Header
+        } else {
+            ReadPhase::Discard { remaining: len }
+        }
+    }
+
+    /// Writes as much of `out` as possible, retaining any remainder in
+    /// `out[out_pos..]` for the next poll.
+    fn poll_drain_out(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let Self {
+            writer,
+            out,
+            out_pos,
+            ..
+        } = self;
+        while *out_pos < out.len() {
+            let n = match Pin::new(&mut *writer).poll_write(cx, &out[*out_pos..]) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                Poll::Ready(Ok(0)) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "anytls stream write zero",
+                    )));
+                }
+                Poll::Ready(Ok(n)) => n,
+            };
+            *out_pos += n;
+        }
+        out.clear();
+        *out_pos = 0;
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncRead for AnyTlsStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        let start = buf.filled().len();
+        loop {
+            if buf.remaining() == 0 {
+                return Poll::Ready(Ok(()));
+            }
+            match this.read_phase {
+                ReadPhase::Eof => return Poll::Ready(Ok(())),
+                ReadPhase::Alert => {
+                    if buf.filled().len() > start {
+                        return Poll::Ready(Ok(()));
+                    }
+                    this.read_phase = ReadPhase::Eof;
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::ConnectionReset,
+                        "anytls alert",
+                    )));
+                }
+                ReadPhase::Discard { remaining } => {
+                    let n = {
+                        let take = remaining.min(DISCARD_BUF_SIZE);
+                        let mut scratch =
+                            [MaybeUninit::<u8>::uninit(); DISCARD_BUF_SIZE];
+                        let mut rb = ReadBuf::uninit(&mut scratch[..take]);
+                        match Pin::new(&mut this.reader).poll_read(cx, &mut rb) {
+                            Poll::Pending => {
+                                return if buf.filled().len() > start {
+                                    Poll::Ready(Ok(()))
+                                } else {
+                                    Poll::Pending
+                                };
+                            }
+                            Poll::Ready(Err(err)) => {
+                                return Poll::Ready(Err(err));
+                            }
+                            Poll::Ready(Ok(())) => rb.filled().len(),
+                        }
+                    };
+                    if n == 0 {
+                        this.read_phase = ReadPhase::Eof;
+                        return Poll::Ready(Ok(()));
+                    }
+                    this.read_phase = Self::skip_phase(remaining - n);
+                }
+                ReadPhase::Header => {
+                    let n = {
+                        let off = this.hdr_len;
+                        let mut hb = ReadBuf::new(&mut this.hdr[off..]);
+                        match Pin::new(&mut this.reader).poll_read(cx, &mut hb) {
+                            Poll::Pending => {
+                                return if buf.filled().len() > start {
+                                    Poll::Ready(Ok(()))
+                                } else {
+                                    Poll::Pending
+                                };
+                            }
+                            Poll::Ready(Err(err)) => {
+                                return Poll::Ready(Err(err));
+                            }
+                            Poll::Ready(Ok(())) => hb.filled().len(),
+                        }
+                    };
+                    if n == 0 {
+                        this.read_phase = ReadPhase::Eof;
+                        return Poll::Ready(Ok(()));
+                    }
+                    this.hdr_len += n;
+                    if this.hdr_len < this.hdr.len() {
+                        continue;
+                    }
+                    let hdr = this.hdr;
+                    this.hdr_len = 0;
+                    let (cmd, stream_id, len) = decode_header(&hdr);
+                    let len = len as usize;
+                    if stream_id != STREAM_ID {
+                        this.read_phase = Self::skip_phase(len);
+                        continue;
+                    }
+                    match cmd {
+                        CMD_PSH => {
+                            this.read_phase = if len == 0 {
+                                ReadPhase::Header
+                            } else {
+                                ReadPhase::Payload { remaining: len }
+                            };
+                        }
+                        CMD_FIN => {
+                            this.read_phase = ReadPhase::Eof;
+                            return Poll::Ready(Ok(()));
+                        }
+                        CMD_ALERT => {
+                            warn!("anytls {} alert", this.name);
+                            this.read_phase = ReadPhase::Alert;
+                        }
+                        // v2 control/padding-scheme frames WASTE(0),
+                        // SYN(1), SETTINGS(4), UPDATE_PADDING_SCHEME(6),
+                        // SERVER_SETTINGS(10) and unknown commands: read and
+                        // discard the payload; we use a fixed no-padding
+                        // scheme.
+                        _ => {
+                            this.read_phase = Self::skip_phase(len);
+                        }
+                    }
+                }
+                ReadPhase::Payload { remaining } => {
+                    let take = buf.remaining().min(remaining);
+                    let delivered = buf.filled().len() > start;
+                    // Read straight into the caller's buffer (no bounce
+                    // buffer, no pre-zeroing).
+                    let n = {
+                        let mut sub = buf.take(take);
+                        match Pin::new(&mut this.reader).poll_read(cx, &mut sub) {
+                            Poll::Pending => {
+                                return if delivered {
+                                    Poll::Ready(Ok(()))
+                                } else {
+                                    Poll::Pending
+                                };
+                            }
+                            Poll::Ready(Err(err)) => {
+                                return Poll::Ready(Err(err));
+                            }
+                            Poll::Ready(Ok(())) => sub.filled().len(),
+                        }
+                    };
+                    if n == 0 {
+                        this.read_phase = ReadPhase::Eof;
+                        return Poll::Ready(Ok(()));
+                    }
+                    // SAFETY: `sub` reported `n` bytes as filled, so the
+                    // underlying reader initialized the first `n` bytes of
+                    // `buf`'s unfilled region.
+                    unsafe { buf.assume_init(n) };
+                    buf.advance(n);
+                    let left = remaining - n;
+                    this.read_phase = if left == 0 {
+                        ReadPhase::Header
+                    } else {
+                        ReadPhase::Payload { remaining: left }
+                    };
+                }
+            }
+        }
+    }
+}
+
+impl AsyncWrite for AnyTlsStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        let this = self.get_mut();
+        if this.fin_queued || this.shutdown_done {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "anytls stream is shut down",
+            )));
+        }
+        ready!(this.poll_drain_out(cx))?;
+        let take = buf.len().min(this.max_payload);
+        let header = encode_header(CMD_PSH, STREAM_ID, take as u16);
+        this.out.clear();
+        this.out.reserve(7 + take);
+        this.out.extend_from_slice(&header);
+        this.out.extend_from_slice(&buf[..take]);
+        this.out_pos = 0;
+        match this.poll_drain_out(cx) {
+            Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+            Poll::Pending | Poll::Ready(Ok(())) => Poll::Ready(Ok(take)),
+        }
+    }
+
+    fn poll_flush(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        ready!(this.poll_drain_out(cx))?;
+        Pin::new(&mut this.writer).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if this.shutdown_done {
+            return Poll::Ready(Ok(()));
+        }
+        ready!(this.poll_drain_out(cx))?;
+        if !this.fin_queued {
+            this.fin_queued = true;
+            this.out.clear();
+            this.out
+                .extend_from_slice(&encode_header(CMD_FIN, STREAM_ID, 0));
+            this.out_pos = 0;
+        }
+        ready!(this.poll_drain_out(cx))?;
+        // Flush the FIN frame, but keep the TLS session open for reading: the
+        // peer may still send data until it sends its own CMD_FIN/EOF. The
+        // underlying TLS stream is shut down when the stream is dropped.
+        ready!(Pin::new(&mut this.writer).poll_flush(cx))?;
+        this.shutdown_done = true;
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl ProxyStream for AnyTlsStream {}
 
 pub struct HandlerOptions {
     pub name: String,
@@ -186,123 +538,13 @@ impl Handler {
         stream.write_all(&handshake).await?;
         stream.flush().await?;
 
-        let (mut remote_read, mut remote_write) = tokio::io::split(stream);
-        let (app_stream, relay_stream) = tokio::io::duplex(duplex_buffer_size());
-        let (mut relay_read, mut relay_write) = tokio::io::split(relay_stream);
-        let name_a = self.opts.name.clone();
-        let name_b = self.opts.name.clone();
-
-        let cancel = CancellationToken::new();
-        let cancel_a = cancel.clone();
-        let cancel_b = cancel;
-
-        tokio::spawn(async move {
-            let mut buf = vec![0u8; relay_buffer_size()];
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = cancel_a.cancelled() => break,
-                    result = relay_read.read(&mut buf) => {
-                        let n = match result {
-                            Ok(n) => n,
-                            Err(err) => {
-                                debug!("anytls {} relay read error: {}", name_a, err);
-                                cancel_a.cancel();
-                                break;
-                            }
-                        };
-
-                        if n == 0 {
-                            if let Err(err) =
-                                Self::write_frame(&mut remote_write, CMD_FIN, STREAM_ID, &[])
-                                    .await
-                            {
-                                debug!("anytls {} send FIN failed: {}", name_a, err);
-                            }
-                            if let Err(err) = remote_write.flush().await {
-                                debug!("anytls {} flush FIN failed: {}", name_a, err);
-                            }
-                            cancel_a.cancel();
-                            break;
-                        }
-
-                        if let Err(err) = Self::write_frame(
-                            &mut remote_write,
-                            CMD_PSH,
-                            STREAM_ID,
-                            &buf[..n],
-                        )
-                        .await
-                        {
-                            debug!("anytls {} send PSH failed: {}", name_a, err);
-                            cancel_a.cancel();
-                            break;
-                        }
-                    }
-                }
-            }
-        });
-
-        tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = cancel_b.cancelled() => break,
-                    result = Self::read_frame(&mut remote_read) => {
-                        let (cmd, stream_id, data) = match result {
-                            Ok(frame) => frame,
-                            Err(err) => {
-                                debug!("anytls {} read frame failed: {}", name_b, err);
-                                cancel_b.cancel();
-                                break;
-                            }
-                        };
-
-                        if stream_id != STREAM_ID {
-                            debug!(
-                                "anytls {} ignores frame for unexpected stream id {}",
-                                name_b, stream_id
-                            );
-                            continue;
-                        }
-
-                        match cmd {
-                            CMD_PSH => {
-                                if let Err(err) = relay_write.write_all(&data).await {
-                                    debug!("anytls {} relay write failed: {}", name_b, err);
-                                    cancel_b.cancel();
-                                    break;
-                                }
-                            }
-                            CMD_FIN => {
-                                if let Err(err) = relay_write.shutdown().await {
-                                    debug!(
-                                        "anytls {} relay shutdown failed: {}",
-                                        name_b, err
-                                    );
-                                }
-                                cancel_b.cancel();
-                                break;
-                            }
-                            CMD_ALERT => {
-                                let msg = String::from_utf8_lossy(&data);
-                                warn!("anytls {} alert: {}", name_b, msg);
-                                let _ = relay_write.shutdown().await;
-                                cancel_b.cancel();
-                                break;
-                            }
-                            // v2: server settings / padding-scheme update — read
-                            // and discard; we use a fixed no-padding scheme.
-                            CMD_SERVER_SETTINGS | CMD_UPDATE_PADDING_SCHEME => {}
-                            CMD_WASTE | CMD_SYN | CMD_SETTINGS => {}
-                            _ => {}
-                        }
-                    }
-                }
-            }
-        });
-
-        Ok(Box::new(app_stream))
+        let (remote_read, remote_write) = tokio::io::split(stream);
+        let app_stream: AnyStream = Box::new(AnyTlsStream::new(
+            self.opts.name.clone(),
+            remote_read,
+            remote_write,
+        ));
+        Ok(app_stream)
     }
 
     /// Encodes a frame into a `BytesMut` without any I/O.
@@ -318,13 +560,12 @@ impl Handler {
             ));
         }
         let mut buf = BytesMut::with_capacity(7 + data.len());
-        buf.put_u8(command);
-        buf.put_u32(stream_id);
-        buf.put_u16(data.len() as u16);
+        buf.put_slice(&encode_header(command, stream_id, data.len() as u16));
         buf.put_slice(data);
         Ok(buf)
     }
 
+    #[cfg(test)]
     async fn write_frame(
         writer: &mut (impl AsyncWrite + Unpin),
         command: u8,
@@ -337,33 +578,23 @@ impl Handler {
                 "anytls frame payload exceeds 65535 bytes",
             ));
         }
-
-        // Build the entire frame in a single buffer to minimize syscalls.
-        // Frame format: [cmd:1B][stream_id:4B][len:2B][data:NB]
-        // This reduces 4 write syscalls to 1, which is critical for
-        // high-throughput scenarios on resource-constrained devices.
-        let mut buf = BytesMut::with_capacity(7 + data.len());
-        buf.put_u8(command);
-        buf.put_u32(stream_id);
-        buf.put_u16(data.len() as u16);
+        let header = encode_header(command, stream_id, data.len() as u16);
+        writer.write_all(&header).await?;
         if !data.is_empty() {
-            buf.put_slice(data);
+            writer.write_all(data).await?;
         }
-        writer.write_all(&buf).await
+        Ok(())
     }
 
+    #[cfg(test)]
     async fn read_frame(
         reader: &mut (impl AsyncRead + Unpin),
     ) -> io::Result<(u8, u32, Vec<u8>)> {
-        // Read the 7-byte header in one syscall instead of 3 separate
-        // reads (read_u8 + read_u32 + read_u16). This halves the number
-        // of read syscalls per frame, improving latency on slow links.
+        use tokio::io::AsyncReadExt;
         let mut header = [0u8; 7];
         reader.read_exact(&mut header).await?;
-        let command = header[0];
-        let stream_id =
-            u32::from_be_bytes([header[1], header[2], header[3], header[4]]);
-        let data_len = u16::from_be_bytes([header[5], header[6]]) as usize;
+        let (command, stream_id, data_len) = decode_header(&header);
+        let data_len = data_len as usize;
         let mut data = vec![0u8; data_len];
         if data_len > 0 {
             reader.read_exact(&mut data).await?;
@@ -806,6 +1037,191 @@ mod tests {
         let mut recv_buf = vec![0u8; payload.len()];
         app.read_exact(&mut recv_buf).await.unwrap();
         assert_eq!(recv_buf, payload);
+    }
+
+    #[tokio::test]
+    async fn test_open_anytls_stream_handles_control_and_fin() {
+        let h = make_handler(false, false);
+        let sess = Session {
+            destination: SocksAddr::try_from(("1.2.3.4".to_owned(), 80)).unwrap(),
+            ..Default::default()
+        };
+        let (client, mut server) = duplex(65536);
+        let mut app = h.open_anytls_stream(Box::new(client), &sess).await.unwrap();
+
+        // Drain handshake.
+        let mut hash_buf = [0u8; 32];
+        server.read_exact(&mut hash_buf).await.unwrap();
+        server.read_u16().await.unwrap();
+        read_frame_raw(&mut server).await;
+        read_frame_raw(&mut server).await;
+        read_frame_raw(&mut server).await;
+
+        // Ignored frame on another stream id, then SETTINGS and SERVER_SETTINGS
+        // control frames, then PSH data split over two frames, then FIN.
+        Handler::write_frame(&mut server, CMD_PSH, 7, b"wrong stream")
+            .await
+            .unwrap();
+        Handler::write_frame(&mut server, CMD_SETTINGS, 0, b"v=2")
+            .await
+            .unwrap();
+        Handler::write_frame(&mut server, 10, 0, &[1, 2, 3, 4])
+            .await
+            .unwrap();
+        Handler::write_frame(&mut server, CMD_PSH, STREAM_ID, b"hello ")
+            .await
+            .unwrap();
+        Handler::write_frame(&mut server, CMD_PSH, STREAM_ID, b"world")
+            .await
+            .unwrap();
+        Handler::write_frame(&mut server, CMD_FIN, STREAM_ID, &[])
+            .await
+            .unwrap();
+
+        let mut recv = Vec::new();
+        app.read_to_end(&mut recv).await.unwrap();
+        assert_eq!(recv, b"hello world");
+
+        // Stream stays at EOF on further reads.
+        let mut extra = [0u8; 8];
+        assert_eq!(app.read(&mut extra).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_open_anytls_stream_shutdown_sends_fin() {
+        let h = make_handler(false, false);
+        let sess = Session {
+            destination: SocksAddr::try_from(("1.2.3.4".to_owned(), 80)).unwrap(),
+            ..Default::default()
+        };
+        let (client, mut server) = duplex(65536);
+        let mut app = h.open_anytls_stream(Box::new(client), &sess).await.unwrap();
+
+        let mut hash_buf = [0u8; 32];
+        server.read_exact(&mut hash_buf).await.unwrap();
+        server.read_u16().await.unwrap();
+        read_frame_raw(&mut server).await;
+        read_frame_raw(&mut server).await;
+        read_frame_raw(&mut server).await;
+
+        app.write_all(b"payload").await.unwrap();
+        app.flush().await.unwrap();
+        app.shutdown().await.unwrap();
+
+        let (cmd, sid, data) = read_frame_raw(&mut server).await;
+        assert_eq!(cmd, CMD_PSH);
+        assert_eq!(sid, STREAM_ID);
+        assert_eq!(data, b"payload");
+
+        let (cmd, sid, data) = read_frame_raw(&mut server).await;
+        assert_eq!(cmd, CMD_FIN);
+        assert_eq!(sid, STREAM_ID);
+        assert!(data.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_open_anytls_stream_splits_large_writes() {
+        let h = make_handler(false, false);
+        let sess = Session {
+            destination: SocksAddr::try_from(("1.2.3.4".to_owned(), 80)).unwrap(),
+            ..Default::default()
+        };
+        let (client, mut server) = duplex(256 * 1024);
+        let mut app = h.open_anytls_stream(Box::new(client), &sess).await.unwrap();
+
+        let mut hash_buf = [0u8; 32];
+        server.read_exact(&mut hash_buf).await.unwrap();
+        server.read_u16().await.unwrap();
+        read_frame_raw(&mut server).await;
+        read_frame_raw(&mut server).await;
+        read_frame_raw(&mut server).await;
+
+        // One write larger than a single frame must be split into frames whose
+        // header + payload fits one 16 KiB TLS record.
+        let payload: Vec<u8> = (0..MAX_FRAME_PAYLOAD * 2 + 100)
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let writer = async {
+            app.write_all(&payload).await.unwrap();
+            app.flush().await.unwrap();
+            app
+        };
+        let reader = async {
+            let mut received = Vec::with_capacity(payload.len());
+            while received.len() < payload.len() {
+                let (cmd, sid, data) = read_frame_raw(&mut server).await;
+                assert_eq!(cmd, CMD_PSH);
+                assert_eq!(sid, STREAM_ID);
+                assert!(
+                    data.len() <= MAX_FRAME_PAYLOAD,
+                    "frame payload {} exceeds one TLS record",
+                    data.len()
+                );
+                received.extend_from_slice(&data);
+            }
+            received
+        };
+        let (_app, received) = tokio::join!(writer, reader);
+        assert_eq!(received, payload);
+    }
+
+    #[tokio::test]
+    async fn test_open_anytls_stream_alert_errors() {
+        let h = make_handler(false, false);
+        let sess = Session {
+            destination: SocksAddr::try_from(("1.2.3.4".to_owned(), 80)).unwrap(),
+            ..Default::default()
+        };
+        let (client, mut server) = duplex(65536);
+        let mut app = h.open_anytls_stream(Box::new(client), &sess).await.unwrap();
+
+        let mut hash_buf = [0u8; 32];
+        server.read_exact(&mut hash_buf).await.unwrap();
+        server.read_u16().await.unwrap();
+        read_frame_raw(&mut server).await;
+        read_frame_raw(&mut server).await;
+        read_frame_raw(&mut server).await;
+
+        Handler::write_frame(&mut server, CMD_ALERT, STREAM_ID, b"boom")
+            .await
+            .unwrap();
+        let mut recv = [0u8; 8];
+        let err = app.read(&mut recv).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionReset);
+    }
+
+    #[tokio::test]
+    async fn test_open_anytls_stream_fragmented_header() {
+        let h = make_handler(false, false);
+        let sess = Session {
+            destination: SocksAddr::try_from(("1.2.3.4".to_owned(), 80)).unwrap(),
+            ..Default::default()
+        };
+        let (client, mut server) = duplex(65536);
+        let mut app = h.open_anytls_stream(Box::new(client), &sess).await.unwrap();
+
+        let mut hash_buf = [0u8; 32];
+        server.read_exact(&mut hash_buf).await.unwrap();
+        server.read_u16().await.unwrap();
+        read_frame_raw(&mut server).await;
+        read_frame_raw(&mut server).await;
+        read_frame_raw(&mut server).await;
+
+        let header = encode_header(CMD_PSH, STREAM_ID, 6);
+        server.write_all(&header[..3]).await.unwrap();
+        server.flush().await.unwrap();
+        let writer = async {
+            server.write_all(&header[3..]).await.unwrap();
+            server.write_all(b"abcdef").await.unwrap();
+            server.flush().await.unwrap();
+        };
+        let reader = async {
+            let mut recv = [0u8; 6];
+            app.read_exact(&mut recv).await.unwrap();
+            recv
+        };
+        let (_, recv) = tokio::join!(writer, reader);
+        assert_eq!(&recv, b"abcdef");
     }
 
     #[tokio::test]

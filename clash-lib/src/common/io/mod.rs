@@ -182,21 +182,17 @@ impl CopyBuffer {
 
             // If our buffer has some data, let's write it out!
             while self.pos < self.cap {
-                let remaining_yield = (YIELD_EVERY_BYTES
-                    .saturating_sub(self.bytes_since_yield)
-                    as usize)
-                    .min(self.cap - self.pos);
-                let to_write = if remaining_yield > 0 {
-                    remaining_yield
-                } else {
-                    self.cap - self.pos
-                };
-
+                // Always hand the whole remaining block to poll_write.  The
+                // old code truncated this slice to whatever was left of the
+                // 256 KiB yield budget, which split full 16 KiB buffers into
+                // tiny writes (and therefore extra TLS records / syscalls)
+                // right before a cooperative yield.  The yield check below
+                // still runs after the block is accepted.
                 let me = &mut *self;
                 let i = ready!(
                     writer
                         .as_mut()
-                        .poll_write(cx, &me.buf[me.pos..me.pos + to_write])
+                        .poll_write(cx, &me.buf[me.pos..me.cap])
                 )?;
                 if i == 0 {
                     return Poll::Ready(Err(io::Error::new(

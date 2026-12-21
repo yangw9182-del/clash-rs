@@ -28,8 +28,13 @@ static GLOBAL: Jemalloc = Jemalloc;
 #[cfg(all(feature = "jemallocator", not(feature = "dhat-heap")))]
 fn tune_jemalloc() {
     // If MALLOC_CONF is explicitly provided by the user, honor it and avoid
-    // overriding.
-    if std::env::var("MALLOC_CONF").is_ok() {
+    // overriding.  tikv-jemallocator is built with the `_rjem_` symbol prefix,
+    // so the environment variable jemalloc actually reads at startup is
+    // `_RJEM_MALLOC_CONF`; check both so an explicit override is never
+    // stomped on by the runtime decay writes below.
+    if std::env::var("_RJEM_MALLOC_CONF").is_ok()
+        || std::env::var("MALLOC_CONF").is_ok()
+    {
         return;
     }
 

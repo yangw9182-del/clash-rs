@@ -46,6 +46,9 @@ pub struct HandlerOptions {
 
 pub struct Handler {
     opts: HandlerOptions,
+    /// Hex(SHA224(password)) precomputed once at construction: the old code
+    /// ran SHA224 + hex encoding on every single connection.
+    auth_header: String,
 
     connector: tokio::sync::RwLock<Option<Arc<dyn RemoteConnector>>>,
 }
@@ -62,8 +65,11 @@ impl std::fmt::Debug for Handler {
 
 impl Handler {
     pub fn new(opts: HandlerOptions) -> Self {
+        let digest = Sha224::digest(opts.password.as_bytes());
+        let auth_header = utils::encode_hex(&digest[..]);
         Self {
             opts,
+            auth_header,
             connector: Default::default(),
         }
     }
@@ -89,9 +95,7 @@ impl Handler {
         };
 
         let mut buf = BytesMut::new();
-        let password = Sha224::digest(self.opts.password.as_bytes());
-        let password = utils::encode_hex(&password[..]);
-        buf.put_slice(password.as_bytes());
+        buf.put_slice(self.auth_header.as_bytes());
         buf.put_slice(b"\r\n");
         buf.put_u8(if udp { 0x03 } else { 0x01 });
         sess.destination.write_buf(&mut buf);
